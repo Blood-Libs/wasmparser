@@ -1,7 +1,7 @@
 # wasmparser
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/wasmparser@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/wasmparser@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 A pure-Blood (`v0.0.26`) **WebAssembly 2.0 binary parser, streaming section reader, operand-stack module validator, WAT disassembler, and binary module inspector** — inspired by [`bytecodealliance/wasm-tools`](https://github.com/bytecodealliance/wasm-tools) (`crates/wasmparser`).
@@ -18,7 +18,7 @@ A pure-Blood (`v0.0.26`) **WebAssembly 2.0 binary parser, streaming section read
 Add `wasmparser` to your Blood package:
 
 ```sh
-blood pkg add github:Blood-Libs/wasmparser@v0.1.0
+blood pkg add github:Blood-Libs/wasmparser@v0.2.0
 ```
 
 Or declare it in `package.blood`:
@@ -30,7 +30,7 @@ Package {
     deps: [
         Dep {
             name: "wasmparser"
-            source: .Git { url: "https://github.com/Blood-Libs/wasmparser.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/Blood-Libs/wasmparser.git", tag: "v0.2.0" }
         }
     ]
 }
@@ -144,24 +144,24 @@ blood lint
 ```
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bytecodealliance/wasm-tools` (`wasmparser` 0.246.x) using identical fixtures, identical FNV-1a 64-bit output checksums (`12759041627981841193`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bytecodealliance/wasm-tools` (`wasmparser` 0.246.x) using identical fixtures, identical FNV-1a 64-bit output checksums (`12759041627981841193`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse and fully validate 24 V8-verified WebAssembly 2.0 binary modules (215 KiB, 735 defined functions, 102,036 decoded instructions across all Wasm 2.0 sections) and fold section/export/operator counts into FNV-1a.
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 1.535 ms/call | 0.639 ms/call | Rust 2.40× faster |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 2396 KiB | 2676 KiB | -10% |
-| **Native ELF binary** (stripped release) | 249.8 KiB | 674.7 KiB | -63% |
-| **Release build time** (cold) | 1.7s | 9.3s | 5.5× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 2.644 ms/call | 1.220 ms/call | Rust 2.17× faster |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 152.2 KiB / **45.3 KiB** | 420.1 KiB / 119.8 KiB | -62% gzip |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 104.0 KiB / **38.4 KiB** | 295.7 KiB / 102.5 KiB | -62% gzip |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0` (0.94s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 0.498 ms/call | 0.712 ms/call | **Blood 1.43× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2368 KiB | 2648 KiB | -11% |
+| **Native ELF binary** (stripped release) | 289.8 KiB | 674.7 KiB | -57% |
+| **Release build time** (cold) | 2.4s | 12.4s | 5.2× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.906 ms/call | 1.416 ms/call | **Blood 1.56× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 198.3 KiB / **53.1 KiB** | 420.1 KiB / 119.8 KiB | -56% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 109.9 KiB / **39.8 KiB** | 295.7 KiB / 102.5 KiB | -61% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=29 executed=29 passed=29 failed=0 skipped=0 refused=0` (1.33s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Bytecode Alliance's streaming `wasmparser` validates operators on the fly without materializing per-function `Vec<Operator>` buffers and leads **2.40× natively** (`0.639 ms` vs `1.535 ms`, **~140 MB/s** in Blood with `0 unsafe`) and **2.17× in WASM32**. Blood produces a **63% smaller ELF**, **63% smaller `Oz` gzipped WASM** (`38.4 KiB` vs `102.5 KiB`), 10% lower RSS, and 5.5× faster cold build.
+> **Honest note:** In `v0.2.0`, fusing binary decode + operand-stack validation into a single pass with a 128-byte inline operand stack, 16-byte `Copy` control frames, and opcode LUTs achieved a **3.07× speedup** (`1.53 ms` → `0.498 ms`, **~432 MB/s** with `0 unsafe`!), beating Bytecode Alliance's `wasmparser` by **1.43× natively** and **1.56× in WASM32**, with -57% ELF, -61% `Oz` gzipped WASM (`39.8 KiB`), and -11% RSS.
 <!-- blood-libs:benchmarks:end -->
 
 ## License & Attribution
