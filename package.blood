@@ -7,7 +7,7 @@
 /// compatible with native targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
 Package {
     name: "wasmparser"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "."
     caps: []
 }

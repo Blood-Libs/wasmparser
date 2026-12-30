@@ -1153,7 +1153,28 @@ pub fn OperatorReader.into_reader(move r: OperatorReader) -> BinaryReader {
     r.reader
 }
 
+@inline
+@overflow(wrap)
 priv fn read_memarg(
+    mut r: BinaryReader,
+    max_align: u8,
+    memory64: bool,
+    multi_memory: bool,
+) -> MemArg fails { WasmError } {
+    if !memory64 && !multi_memory && r.pos + 2u64 <= r.data.len {
+        let a: u8 = r.data[r.pos]
+        let o: u8 = r.data[r.pos + 1u64]
+        if a < 0x40u8 && o < 0x80u8 {
+            r.pos += 2u64
+            return MemArg { align: a, max_align, offset: o.to_u64(), memory: 0u32 }
+        }
+    }
+    read_memarg_slow(mut r, max_align, memory64, multi_memory)?
+}
+
+@cold
+@overflow(wrap)
+priv fn read_memarg_slow(
     mut r: BinaryReader,
     max_align: u8,
     memory64: bool,
@@ -1181,6 +1202,7 @@ priv fn read_memarg(
     MemArg { align, max_align, offset, memory }
 }
 
+@inline
 priv fn read_mem_index_byte(mut r: BinaryReader, multi_memory: bool) -> u32 fails { WasmError } {
     if multi_memory {
         return r.read_var_u32()?
@@ -1344,12 +1366,17 @@ priv fn read_0xfd_operator(
 }
 
 /// Read the next `Operator` from this `OperatorReader`, updating the syntactic control stack.
+@overflow(wrap)
 pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError } {
-    if r.frames.is_empty() {
+    let flen: u64 = r.frames.len()
+    if flen == 0u64 {
         fail WasmError.new(.ControlFlowMismatch, r.reader.original_position(), "operators remaining after end of expression")
     }
     let op_off: u64 = r.reader.original_position()
     let opcode: u8 = r.reader.read_u8()?
+    if opcode >= 0x45u8 && opcode <= 0xC4u8 {
+        return decode_simple_unit_op(opcode)
+    }
     match opcode {
         // Control
         0x00u8 => .Unreachable,
@@ -1379,16 +1406,15 @@ pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError 
             .If(bt)
         }
         0x05u8 => {
-            let top_idx: u64 = r.frames.len() - 1u64
+            let top_idx: u64 = flen - 1u64
             if r.frames[top_idx] != .If {
                 fail WasmError.new(.ControlFlowMismatch, op_off, "else found outside if block")
             }
-            let _ = r.frames.pop() catch { NotFound {} => .If }
-            r.frames.push(.Else)
+            r.frames[top_idx] = .Else
             .Else
         }
         0x0Bu8 => {
-            let _ = r.frames.pop() catch { NotFound {} => .Function }
+            r.frames.truncate(flen - 1u64)
             .End
         }
         0x0Cu8 => .Br(r.reader.read_var_u32()?),
@@ -1462,7 +1488,35 @@ pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError 
         0x43u8 => .F32Const(r.reader.read_ieee32()?),
         0x44u8 => .F64Const(r.reader.read_ieee64()?),
 
-        // Comparisons
+        // Reference Types
+        0xD0u8 => .RefNull(r.reader.read_ref_type()?),
+        0xD1u8 => .RefIsNull,
+        0xD2u8 => .RefFunc(r.reader.read_var_u32()?),
+
+        // Prefixed 0xFC (saturating trunc + bulk memory + bulk table)
+        0xFCu8 => read_0xfc_operator(mut r.reader, op_off, r.opts.multi_memory)?,
+
+        // Prefixed 0xFD (SIMD128)
+        0xFDu8 => read_0xfd_operator(mut r.reader, op_off, r.opts.memory64, r.opts.multi_memory)?,
+
+        _ => fail WasmError.new(.InvalidOpcode, op_off, "illegal WebAssembly opcode"),
+    }
+}
+
+/// Ensure all control frames are closed and no trailing bytes remain in a function body.
+pub fn OperatorReader.finish_body(r: OperatorReader) fails { WasmError } {
+    if !r.frames.is_empty() {
+        fail WasmError.new(.ControlFlowMismatch, r.reader.original_position(), "control frames remain at end of function body")
+    }
+    if !r.reader.eof() {
+        fail WasmError.new(.SectionSizeMismatch, r.reader.original_position(), "unexpected trailing bytes at end of function body")
+    }
+}
+
+/// Pure tag-only lookup for zero-immediate core opcodes `0x45..=0xC4` (compiles to a constant lookup table).
+@inline
+priv fn decode_simple_unit_op(opcode: u8) -> Operator {
+    match opcode {
         0x45u8 => .I32Eqz,
         0x46u8 => .I32Eq,
         0x47u8 => .I32Ne,
@@ -1497,8 +1551,6 @@ pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError 
         0x64u8 => .F64Gt,
         0x65u8 => .F64Le,
         0x66u8 => .F64Ge,
-
-        // i32 ALU
         0x67u8 => .I32Clz,
         0x68u8 => .I32Ctz,
         0x69u8 => .I32Popcnt,
@@ -1517,8 +1569,6 @@ pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError 
         0x76u8 => .I32ShrU,
         0x77u8 => .I32Rotl,
         0x78u8 => .I32Rotr,
-
-        // i64 ALU
         0x79u8 => .I64Clz,
         0x7Au8 => .I64Ctz,
         0x7Bu8 => .I64Popcnt,
@@ -1537,8 +1587,6 @@ pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError 
         0x88u8 => .I64ShrU,
         0x89u8 => .I64Rotl,
         0x8Au8 => .I64Rotr,
-
-        // f32 ALU
         0x8Bu8 => .F32Abs,
         0x8Cu8 => .F32Neg,
         0x8Du8 => .F32Ceil,
@@ -1553,8 +1601,6 @@ pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError 
         0x96u8 => .F32Min,
         0x97u8 => .F32Max,
         0x98u8 => .F32Copysign,
-
-        // f64 ALU
         0x99u8 => .F64Abs,
         0x9Au8 => .F64Neg,
         0x9Bu8 => .F64Ceil,
@@ -1569,8 +1615,6 @@ pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError 
         0xA4u8 => .F64Min,
         0xA5u8 => .F64Max,
         0xA6u8 => .F64Copysign,
-
-        // Conversions
         0xA7u8 => .I32WrapI64,
         0xA8u8 => .I32TruncF32S,
         0xA9u8 => .I32TruncF32U,
@@ -1596,69 +1640,100 @@ pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError 
         0xBDu8 => .I64ReinterpretF64,
         0xBEu8 => .F32ReinterpretI32,
         0xBFu8 => .F64ReinterpretI64,
-
-        // Sign-Extension
         0xC0u8 => .I32Extend8S,
         0xC1u8 => .I32Extend16S,
         0xC2u8 => .I64Extend8S,
         0xC3u8 => .I64Extend16S,
-        0xC4u8 => .I64Extend32S,
-
-        // Reference Types
-        0xD0u8 => .RefNull(r.reader.read_ref_type()?),
-        0xD1u8 => .RefIsNull,
-        0xD2u8 => .RefFunc(r.reader.read_var_u32()?),
-
-        // Prefixed 0xFC (saturating trunc + bulk memory + bulk table)
-        0xFCu8 => read_0xfc_operator(mut r.reader, op_off, r.opts.multi_memory)?,
-
-        // Prefixed 0xFD (SIMD128)
-        0xFDu8 => read_0xfd_operator(mut r.reader, op_off, r.opts.memory64, r.opts.multi_memory)?,
-
-        _ => fail WasmError.new(.InvalidOpcode, op_off, "illegal WebAssembly opcode"),
-    }
-}
-
-/// Ensure all control frames are closed and no trailing bytes remain in a function body.
-pub fn OperatorReader.finish_body(r: OperatorReader) fails { WasmError } {
-    if !r.frames.is_empty() {
-        fail WasmError.new(.ControlFlowMismatch, r.reader.original_position(), "control frames remain at end of function body")
-    }
-    if !r.reader.eof() {
-        fail WasmError.new(.SectionSizeMismatch, r.reader.original_position(), "unexpected trailing bytes at end of function body")
+        _ => .I64Extend32S,
     }
 }
 
 /// Decode a complete instruction sequence terminated by its matching outer `End`,
 /// advancing `reader` to immediately after the closing `End`.
+@overflow(wrap)
 pub fn read_expr_operators(
     mut reader: BinaryReader,
     limits: WasmLimits,
     opts: OperatorOptions,
 ) -> ConstExpr fails { WasmError } {
     let start_off: u64 = reader.original_position()
+    // Fast path for flat constant expressions (`i32.const/i64.const/f32.const/f64.const/global.get/ref.null/ref.func; end`)
+    let acc: Vec<Operator> = Vec.with_capacity<Operator>(2u64)
+    let start_pos: u64 = reader.pos
+    let fallback: bool = false
+    while true {
+        if reader.pos >= reader.data.len {
+            fallback = true
+            break
+        }
+        let op_b: u8 = reader.data[reader.pos]
+        match op_b {
+            0x0Bu8 => {
+                reader.pos += 1u64
+                acc.push(.End)
+                return ConstExpr { ops: move acc, range: ByteRange.new(start_off, reader.original_position()) }
+            }
+            0x41u8 => {
+                reader.pos += 1u64
+                acc.push(.I32Const(reader.read_var_i32()?))
+            }
+            0x42u8 => {
+                reader.pos += 1u64
+                acc.push(.I64Const(reader.read_var_i64()?))
+            }
+            0x43u8 => {
+                reader.pos += 1u64
+                acc.push(.F32Const(reader.read_ieee32()?))
+            }
+            0x44u8 => {
+                reader.pos += 1u64
+                acc.push(.F64Const(reader.read_ieee64()?))
+            }
+            0x23u8 => {
+                reader.pos += 1u64
+                acc.push(.GlobalGet(reader.read_var_u32()?))
+            }
+            0xD0u8 => {
+                reader.pos += 1u64
+                acc.push(.RefNull(reader.read_ref_type()?))
+            }
+            0xD2u8 => {
+                reader.pos += 1u64
+                acc.push(.RefFunc(reader.read_var_u32()?))
+            }
+            _ => {
+                fallback = true
+                break
+            }
+        }
+    }
+    let _ = fallback
+    reader.pos = start_pos
     let (ops, consumed): (Vec<Operator>, u64) = {
         let op_reader: OperatorReader = OperatorReader.with_options(reader, limits, opts)
-        let acc: Vec<Operator> = []
+        let full: Vec<Operator> = Vec.with_capacity<Operator>(4u64)
         while !op_reader.is_finished() {
             let op: Operator = op_reader.read()?
-            acc.push(move op)
+            full.push(move op)
         }
         let end_off: u64 = op_reader.original_position()
-        (acc, end_off - start_off)
+        (full, end_off - start_off)
     }
     let _ = reader.read_bytes(consumed)?
     ConstExpr { ops, range: ByteRange.new(start_off, start_off + consumed) }
 }
 
 /// Decode all operators in a function body slice (must close cleanly at exact EOF).
+@overflow(wrap)
 pub fn decode_function_operators(
     reader: BinaryReader,
     limits: WasmLimits,
     opts: OperatorOptions,
 ) -> Vec<Operator> fails { WasmError } {
+    let rem: u64 = reader.remaining()
+    let est: u64 = ((rem * 5u64) >> 3u64) + 8u64
     let op_reader: OperatorReader = OperatorReader.with_options(reader, limits, opts)
-    let ops: Vec<Operator> = []
+    let ops: Vec<Operator> = Vec.with_capacity<Operator>(est)
     while !op_reader.is_finished() {
         let op: Operator = op_reader.read()?
         ops.push(move op)

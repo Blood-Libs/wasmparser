@@ -91,6 +91,7 @@ pub struct WasmError {
 }
 
 /// Construct a new `WasmError`.
+@cold
 pub fn WasmError.new(kind: WasmErrorKind, offset: u64, message: str) -> WasmError {
     WasmError { kind, offset, message: message.clone() }
 }

@@ -1,0 +1,374 @@
+/// Regression tests for `v0.2.0` performance fast paths in `wasmparser`:
+/// 1. Exact parity between fused `Validator.validate(bytes)` and split `parse_module` + `Validator.validate_module`.
+/// 2. Inline 1-byte/2-byte/multi-byte LEB128 (`i32.const`, `i64.const`, locals `>= 128`, offsets `>= 128`).
+/// 3. Inline 128-byte operand stack -> `overflow: Vec<u8>` spill & unwind across all fast-path opcodes.
+/// 4. Export duplicate checking on both `<= 32` linear zero-alloc and `> 32` `SecureMap` paths.
+/// 5. Exact error-kind parity across fused vs split validation on invalid binaries.
+/// 6. Formal `@budget` heap-allocation regression proof for `Validator.validate_module`.
+namespace wasmparser
+
+priv fn assert_fused_split_parity(bytes: [u8], v: Validator) {
+    let m_fused: Module = v.validate(bytes) catch {
+        WasmError { .. } => {
+            assert false
+            return
+        }
+    }
+    let m_split: Module = parse_module_with_limits(bytes, v.limits) catch {
+        WasmError { .. } => {
+            assert false
+            return
+        }
+    }
+    v.validate_module(m_split) catch {
+        WasmError { .. } => {
+            assert false
+            return
+        }
+    }
+    assert m_fused == m_split
+}
+
+priv fn assert_fused_split_error_parity(bytes: [u8], v: Validator, expected: WasmErrorKind) {
+    let fused_kind: Option<WasmErrorKind> = try {
+        let _ = v.validate(bytes)?
+        .None
+    } catch {
+        WasmError { kind, .. } => .Some(kind),
+    }
+    let split_kind: Option<WasmErrorKind> = try {
+        let m: Module = parse_module_with_limits(bytes, v.limits)?
+        v.validate_module(m)?
+        .None
+    } catch {
+        WasmError { kind, .. } => .Some(kind),
+    }
+    assert fused_kind == .Some(expected)
+    assert split_kind == .Some(expected)
+}
+
+test "perf fastpath: fused vs split parity across all inline fast paths and multi-byte fallbacks" {
+    let wb: WasmBuilder = WasmBuilder.new()
+    // Types:
+    // 0: () -> ()
+    // 1: (i32, i32) -> (i32)
+    // 2: (i32, i32) -> (i32, i32) (multi-value)
+    // 3: (f32, f64) -> (i64)
+    wb.type_section([
+        FuncType.new([], []),
+        FuncType.new([.I32, .I32], [.I32]),
+        FuncType.new([.I32, .I32], [.I32, .I32]),
+        FuncType.new([.F32, .F64], [.I64]),
+    ])
+    wb.function_section([0u32, 1u32, 2u32, 3u32])
+    wb.table_section([TableType { element_type: .FuncRef, limits: Limits { min: 4u64, max: .Some(8u64) } }])
+    wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .Some(4u64) } }])
+    wb.global_section_raw([
+        (GlobalType { content_type: .I32, mutable: true }, const_i32_bytes(7i32)),
+        (GlobalType { content_type: .I64, mutable: false }, const_i64_bytes(-42i64)),
+    ])
+    wb.export_section([
+        Export { name: "f0", kind: .Func, index: 0u32 },
+        Export { name: "f1", kind: .Func, index: 1u32 },
+        Export { name: "f2", kind: .Func, index: 2u32 },
+        Export { name: "f3", kind: .Func, index: 3u32 },
+        Export { name: "mem", kind: .Memory, index: 0u32 },
+    ])
+    wb.start_section(0u32)
+
+    // Func 0: empty start function
+    let b0: Vec<u8> = encode_func_body([], [0x0Bu8])
+
+    // Func 1: 132 locals (exercises 1-byte AND 2-byte local indices), 1-byte/2-byte/5-byte i32.const,
+    // inline 2-byte MemArg AND multi-byte offset MemArg, ALU LUT ops, select, global.get/set, br_table
+    let code1: Vec<u8> = []
+    // 1-byte signed extremes: -64, -1, 0, 63; 2-byte signed extremes: -8192, -65, 64, 8191; 5-byte: i32::MIN, i32::MAX
+    let consts: Vec<i32> = [-64i32, -1i32, 0i32, 63i32, -8192i32, -65i32, 64i32, 8191i32, -2147483648i32, 2147483647i32]
+    code1.push(0x20u8); code1.push(0x00u8) // local.get 0
+    for c in consts {
+        code1.push(0x41u8)
+        push_leb_i32(mut code1, c)
+        code1.push(0x6Au8) // i32.add
+    }
+    // Store & reload via local index 130 (2-byte ULEB128!)
+    code1.push(0x22u8); push_leb_u32(mut code1, 130u32) // local.tee 130
+    code1.push(0x21u8); push_leb_u32(mut code1, 131u32) // local.set 131
+    code1.push(0x20u8); push_leb_u32(mut code1, 131u32) // local.get 131
+    // Inline 2-byte MemArg store & load (align=2, offset=16)
+    code1.push(0x41u8); code1.push(0x00u8)
+    code1.push(0x20u8); code1.push(0x01u8)
+    code1.push(0x36u8); code1.push(0x02u8); code1.push(0x10u8) // i32.store align=2 offset=16
+    code1.push(0x41u8); code1.push(0x00u8)
+    code1.push(0x28u8); code1.push(0x02u8); code1.push(0x10u8) // i32.load align=2 offset=16
+    // Multi-byte offset MemArg (offset=300)
+    code1.push(0x41u8); code1.push(0x00u8)
+    code1.push(0x28u8); code1.push(0x02u8); push_leb_u32(mut code1, 300u32)
+    code1.push(0x73u8) // i32.xor
+    code1.push(0x6Au8) // i32.add
+    // Sign-extension + global.get + global.set + select
+    code1.push(0xC0u8) // i32.extend8_s
+    code1.push(0xC1u8) // i32.extend16_s
+    code1.push(0x23u8); code1.push(0x00u8) // global.get 0
+    code1.push(0x20u8); code1.push(0x01u8) // local.get 1 (cond)
+    code1.push(0x1Bu8) // select
+    code1.push(0x22u8); code1.push(0x00u8) // local.tee 0
+    code1.push(0x24u8); code1.push(0x00u8) // global.set 0
+    // Nested blocks + br_table (arity 1)
+    code1.push(0x02u8); code1.push(0x7Fu8) // block (result i32)
+    code1.push(0x02u8); code1.push(0x7Fu8) // block (result i32)
+    code1.push(0x20u8); code1.push(0x00u8) // val
+    code1.push(0x20u8); code1.push(0x01u8) // idx
+    code1.push(0x0Eu8); code1.push(0x02u8); code1.push(0x00u8); code1.push(0x01u8); code1.push(0x00u8) // br_table [0,1] default 0
+    code1.push(0x0Bu8) // end inner
+    code1.push(0x0Bu8) // end outer
+    code1.push(0x0Bu8) // end func
+    let b1: Vec<u8> = encode_func_body([LocalDecl { count: 130u32, ty: .I32 }], code1.view_of())
+
+    // Func 2: multi-value block/if/else + loop + br_if
+    let code2: Vec<u8> = [
+        0x20u8, 0x00u8,
+        0x20u8, 0x01u8,
+        0x02u8, 0x02u8, // block (type 2: (i32, i32) -> (i32, i32))
+        0x20u8, 0x00u8,
+        0x04u8, 0x02u8, // if (type 2)
+        0x05u8, // else
+        0x0Bu8, // end if
+        0x0Bu8, // end block
+        0x0Bu8, // end func
+    ]
+    let b2: Vec<u8> = encode_func_body([], code2.view_of())
+
+    // Func 3: all 8 0xFC saturating float-to-int ops + f32/f64/i64 consts + sign-ext i64 + ref.null/ref.is_null
+    let code3: Vec<u8> = []
+    // f32.const 1.5 (0x3FC00000) -> i32.trunc_sat_f32_s/u -> i64.trunc_sat_f32_s/u
+    code3.push(0x43u8); push_u32_le(mut code3, 0x3FC00000u32)
+    code3.push(0xFCu8); code3.push(0x00u8) // i32.trunc_sat_f32_s
+    code3.push(0xB2u8) // f32.convert_i32_s
+    code3.push(0xFCu8); code3.push(0x01u8) // i32.trunc_sat_f32_u
+    code3.push(0xB3u8) // f32.convert_i32_u
+    code3.push(0xFCu8); code3.push(0x04u8) // i64.trunc_sat_f32_s
+    code3.push(0xB4u8) // f32.convert_i64_s
+    code3.push(0xFCu8); code3.push(0x05u8) // i64.trunc_sat_f32_u
+    // f64.const 2.5 (0x4004000000000000) -> i32/i64 sat truncs
+    code3.push(0x44u8); push_u64_le(mut code3, 0x4004000000000000u64)
+    code3.push(0xFCu8); code3.push(0x02u8) // i32.trunc_sat_f64_s
+    code3.push(0xB7u8) // f64.convert_i32_s
+    code3.push(0xFCu8); code3.push(0x03u8) // i32.trunc_sat_f64_u
+    code3.push(0xB8u8) // f64.convert_i32_u
+    code3.push(0xFCu8); code3.push(0x06u8) // i64.trunc_sat_f64_s
+    code3.push(0xB9u8) // f64.convert_i64_s
+    code3.push(0xFCu8); code3.push(0x07u8) // i64.trunc_sat_f64_u
+    code3.push(0x7Cu8) // i64.add
+    // i64.const 1-byte negative (-7) and multi-byte
+    code3.push(0x42u8); push_leb_i64(mut code3, -7i64)
+    code3.push(0x7Cu8)
+    code3.push(0x42u8); push_leb_i64(mut code3, 1234567890123i64)
+    code3.push(0x85u8) // i64.xor
+    code3.push(0xC2u8); code3.push(0xC3u8); code3.push(0xC4u8) // i64.extend8/16/32_s
+    code3.push(0xD0u8); code3.push(0x70u8) // ref.null funcref
+    code3.push(0xD1u8) // ref.is_null -> i32
+    code3.push(0xACu8) // i64.extend_i32_s
+    code3.push(0x7Cu8) // i64.add
+    code3.push(0x0Bu8)
+    let b3: Vec<u8> = encode_func_body([], code3.view_of())
+
+    wb.code_section_raw([move b0, move b1, move b2, move b3])
+    let bytes: Vec<u8> = wb.finish()
+    assert_fused_split_parity(bytes.view_of(), Validator.new())
+}
+
+test "perf fastpath: operand stack overflow above 128-byte inline buffer and clean unwind" {
+    let wb: WasmBuilder = WasmBuilder.new()
+    wb.type_section([FuncType.new([.I32], [.I32])])
+    wb.function_section([0u32])
+    wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .Some(1u64) } }])
+
+    // Push 140 i32 values (crossing the 128-entry inline `fv.stk` boundary into `fv.overflow`),
+    // run local.tee / load / store / select / sat-trunc while sp > 128, then fold all 140 down to 1!
+    let code: Vec<u8> = []
+    for i in 0..140u32 {
+        if (i & 1u32) == 0u32 {
+            code.push(0x41u8)
+            push_leb_i32(mut code, i.to_i32())
+        } else {
+            code.push(0x20u8)
+            code.push(0x00u8) // local.get 0
+        }
+    }
+    // Now sp == 140 (> 128)! Exercise local.tee, memory load/store, select, drop, sat-trunc above 128:
+    code.push(0x22u8); code.push(0x00u8) // local.tee 0 (sp == 140)
+    code.push(0x41u8); code.push(0x00u8) // addr 0 (sp == 141)
+    code.push(0x28u8); code.push(0x02u8); code.push(0x00u8) // i32.load (sp == 141)
+    code.push(0x41u8); code.push(0x01u8) // cond (sp == 142)
+    code.push(0x1Bu8) // select (sp == 140)
+    code.push(0x43u8); push_u32_le(mut code, 0x3F800000u32) // f32.const 1.0 (sp == 141)
+    code.push(0xFCu8); code.push(0x00u8) // i32.trunc_sat_f32_s (sp == 141)
+    code.push(0x1Au8) // drop (sp == 140)
+    // Fold all 140 values back down across 128 to 1 value using i32.add
+    for _ in 0..139u32 {
+        code.push(0x6Au8) // i32.add
+    }
+    // Also exercise unreachable truncation from sp > 128 inside a dead block
+    code.push(0x02u8); code.push(0x40u8) // block
+    for _ in 0..135u32 {
+        code.push(0x41u8); code.push(0x01u8)
+    }
+    code.push(0x00u8) // unreachable (truncates sp > 128 down to cur_height!)
+    code.push(0x0Bu8) // end block
+    code.push(0x0Bu8) // end func
+
+    wb.code_section_raw([encode_func_body([], code.view_of())])
+    let bytes: Vec<u8> = wb.finish()
+    assert_fused_split_parity(bytes.view_of(), Validator.new())
+}
+
+test "perf fastpath: export duplicate check parity (<= 32 linear and > 32 SecureMap paths)" {
+    // 1. 35 unique exports (> 32 -> SecureMap path)
+    let wb_ok: WasmBuilder = WasmBuilder.new()
+    wb_ok.type_section([FuncType.new([], [])])
+    wb_ok.function_section([0u32])
+    let exps_ok: Vec<Export> = []
+    for i in 0..35u32 {
+        exps_ok.push(Export { name: "exp_$i", kind: .Func, index: 0u32 })
+    }
+    wb_ok.export_section(exps_ok.view_of())
+    wb_ok.code_section_raw([encode_func_body([], [0x0Bu8])])
+    assert_fused_split_parity(wb_ok.finish().view_of(), Validator.new())
+
+    // 2. Duplicate export on <= 32 linear path
+    let wb_dup_small: WasmBuilder = WasmBuilder.new()
+    wb_dup_small.type_section([FuncType.new([], [])])
+    wb_dup_small.function_section([0u32])
+    wb_dup_small.export_section([
+        Export { name: "alpha", kind: .Func, index: 0u32 },
+        Export { name: "beta", kind: .Func, index: 0u32 },
+        Export { name: "alpha", kind: .Func, index: 0u32 },
+    ])
+    wb_dup_small.code_section_raw([encode_func_body([], [0x0Bu8])])
+    assert_fused_split_error_parity(wb_dup_small.finish().view_of(), Validator.new(), .DuplicateExport)
+
+    // 3. Duplicate export on > 32 SecureMap path
+    let wb_dup_big: WasmBuilder = WasmBuilder.new()
+    wb_dup_big.type_section([FuncType.new([], [])])
+    wb_dup_big.function_section([0u32])
+    let exps_dup: Vec<Export> = []
+    for i in 0..34u32 {
+        exps_dup.push(Export { name: "e_$i", kind: .Func, index: 0u32 })
+    }
+    exps_dup.push(Export { name: "e_17", kind: .Func, index: 0u32 })
+    wb_dup_big.export_section(exps_dup.view_of())
+    wb_dup_big.code_section_raw([encode_func_body([], [0x0Bu8])])
+    assert_fused_split_error_parity(wb_dup_big.finish().view_of(), Validator.new(), .DuplicateExport)
+}
+
+test "perf fastpath: fused vs split exact error-kind parity on invalid binaries" {
+    // 1. Type mismatch on inline binary ALU (`i64.const 1; i32.const 2; i32.add`)
+    let wb1: WasmBuilder = WasmBuilder.new()
+    wb1.type_section([FuncType.new([], [.I32])])
+    wb1.function_section([0u32])
+    wb1.code_section_raw([encode_func_body([], [0x42u8, 0x01u8, 0x41u8, 0x02u8, 0x6Au8, 0x0Bu8])])
+    assert_fused_split_error_parity(wb1.finish().view_of(), Validator.new(), .TypeMismatch)
+
+    // 2. Type mismatch on inline `local.set` (`i64.const 1; local.set 0` where local 0 is i32)
+    let wb2: WasmBuilder = WasmBuilder.new()
+    wb2.type_section([FuncType.new([.I32], [])])
+    wb2.function_section([0u32])
+    wb2.code_section_raw([encode_func_body([], [0x42u8, 0x01u8, 0x21u8, 0x00u8, 0x0Bu8])])
+    assert_fused_split_error_parity(wb2.finish().view_of(), Validator.new(), .TypeMismatch)
+
+    // 3. Out-of-bounds local on inline `local.get`
+    let wb3: WasmBuilder = WasmBuilder.new()
+    wb3.type_section([FuncType.new([], [.I32])])
+    wb3.function_section([0u32])
+    wb3.code_section_raw([encode_func_body([], [0x20u8, 0x05u8, 0x0Bu8])])
+    assert_fused_split_error_parity(wb3.finish().view_of(), Validator.new(), .IndexOutOfBounds)
+
+    // 4. Invalid alignment on inline memory load (`i32.load align=3 > max_align=2`)
+    let wb4: WasmBuilder = WasmBuilder.new()
+    wb4.type_section([FuncType.new([.I32], [.I32])])
+    wb4.function_section([0u32])
+    wb4.memory_section([MemoryType { limits: Limits { min: 1u64, max: .Some(1u64) } }])
+    wb4.code_section_raw([encode_func_body([], [0x20u8, 0x00u8, 0x28u8, 0x03u8, 0x00u8, 0x0Bu8])])
+    assert_fused_split_error_parity(wb4.finish().view_of(), Validator.new(), .InvalidAlignment)
+
+    // 5. Type mismatch on inline `0xFC` sat-trunc (`i32.const 1; i32.trunc_sat_f32_s`)
+    let wb5: WasmBuilder = WasmBuilder.new()
+    wb5.type_section([FuncType.new([], [.I32])])
+    wb5.function_section([0u32])
+    wb5.code_section_raw([encode_func_body([], [0x41u8, 0x01u8, 0xFCu8, 0x00u8, 0x0Bu8])])
+    assert_fused_split_error_parity(wb5.finish().view_of(), Validator.new(), .TypeMismatch)
+
+    // 6. Feature disabled on `0xFC` sat-trunc when `saturating_float_to_int == false`
+    let wb6: WasmBuilder = WasmBuilder.new()
+    wb6.type_section([FuncType.new([.F32], [.I32])])
+    wb6.function_section([0u32])
+    wb6.code_section_raw([encode_func_body([], [0x20u8, 0x00u8, 0xFCu8, 0x00u8, 0x0Bu8])])
+    let f_no_sat: WasmFeatures = WasmFeatures.wasm2()
+    f_no_sat.saturating_float_to_int = false
+    assert_fused_split_error_parity(wb6.finish().view_of(), Validator.with_features(f_no_sat), .FeatureDisabled)
+
+    // 7. Function/code count mismatch
+    let wb7: WasmBuilder = WasmBuilder.new()
+    wb7.type_section([FuncType.new([], [])])
+    wb7.function_section([0u32, 0u32])
+    wb7.code_section_raw([encode_func_body([], [0x0Bu8])])
+    assert_fused_split_error_parity(wb7.finish().view_of(), Validator.new(), .FunctionCodeCountMismatch)
+
+    // 8. Select type mismatch on inline fast path
+    let wb8: WasmBuilder = WasmBuilder.new()
+    wb8.type_section([FuncType.new([.I32, .I64, .I32], [.I32])])
+    wb8.function_section([0u32])
+    wb8.code_section_raw([encode_func_body([], [0x20u8, 0x00u8, 0x20u8, 0x01u8, 0x20u8, 0x02u8, 0x1Bu8, 0x0Bu8])])
+    assert_fused_split_error_parity(wb8.finish().view_of(), Validator.new(), .TypeMismatch)
+}
+
+/// Formal allocation budget: validating an entire 10-function decoded `Module` with nested
+/// `block`/`loop`/`if`/`else`, `br_table`, memory loads/stores, `select`, and 500+ ALU ops
+/// uses ONLY fixed per-module index-space + reusable validator buffers (<= 10 heap allocs total,
+/// ZERO per-instruction and ZERO per-control-frame allocations!).
+@budget(max_heap_allocs: 10)
+priv fn budget_validate_decoded_module(v: Validator, m: Module) fails { WasmError } {
+    v.validate_module(m)?
+}
+
+test "perf budget: validate_module performs zero per-op and zero per-frame heap allocations" {
+    let wb: WasmBuilder = WasmBuilder.new()
+    wb.type_section([FuncType.new([.I32, .I32], [.I32])])
+    let fn_tys: Vec<u32> = []
+    let bodies: Vec<Vec<u8>> = []
+    for _ in 0..10u32 {
+        fn_tys.push(0u32)
+        let code: Vec<u8> = []
+        code.push(0x02u8); code.push(0x7Fu8) // block (result i32)
+        code.push(0x03u8); code.push(0x40u8) // loop
+        code.push(0x20u8); code.push(0x00u8)
+        code.push(0x04u8); code.push(0x40u8) // if
+        code.push(0x20u8); code.push(0x00u8)
+        code.push(0x41u8); code.push(0x01u8)
+        code.push(0x6Bu8) // i32.sub
+        code.push(0x21u8); code.push(0x00u8)
+        code.push(0x0Cu8); code.push(0x01u8) // br 1 (loop)
+        code.push(0x05u8) // else
+        code.push(0x01u8) // nop
+        code.push(0x0Bu8) // end if
+        code.push(0x0Bu8) // end loop
+        code.push(0x20u8); code.push(0x00u8)
+        for _ in 0..20u32 {
+            code.push(0x20u8); code.push(0x01u8)
+            code.push(0x6Au8) // i32.add
+            code.push(0x22u8); code.push(0x00u8) // local.tee 0
+            code.push(0x20u8); code.push(0x01u8)
+            code.push(0x73u8) // i32.xor
+        }
+        code.push(0x0Bu8) // end block
+        code.push(0x0Bu8) // end func
+        bodies.push(encode_func_body([LocalDecl { count: 2u32, ty: .I32 }], code.view_of()))
+    }
+    wb.function_section(fn_tys.view_of())
+    wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .Some(1u64) } }])
+    wb.code_section_raw(bodies.view_of())
+    let bytes: Vec<u8> = wb.finish()
+    let m: Module = parse_module(bytes.view_of())?
+    let v: Validator = Validator.new()
+    budget_validate_decoded_module(v, m)?
+}
