@@ -1,0 +1,507 @@
+/// Comprehensive tests for streaming `Parser`, all 13 WebAssembly 2.0 sections,
+/// `name` and `producers` custom sections, and full operator decoding (Core + 0xFC + 0xFD SIMD128).
+namespace wasmparser
+
+test "Parser parses all 13 WebAssembly 2.0 sections in canonical order including DataCount before Code" {
+    let wb: WasmBuilder = WasmBuilder.new()
+
+    // Section 0 (Custom before Type): producers
+    let prod_payload: Vec<u8> = []
+    push_leb_u32(mut prod_payload, 2u32) // 2 fields
+    push_wasm_str(mut prod_payload, "language")
+    push_leb_u32(mut prod_payload, 1u32)
+    push_wasm_str(mut prod_payload, "Blood")
+    push_wasm_str(mut prod_payload, "0.0.26")
+    push_wasm_str(mut prod_payload, "processed-by")
+    push_leb_u32(mut prod_payload, 1u32)
+    push_wasm_str(mut prod_payload, "wasmparser")
+    push_wasm_str(mut prod_payload, "0.1.0")
+    wb.custom_section("producers", prod_payload.view_of())
+
+    // Section 1: Type
+    wb.type_section([
+        FuncType.new([], []),
+        FuncType.new([.I32, .I32], [.I32, .I64]), // multi-value
+    ])
+
+    // Section 2: Import
+    wb.import_section([
+        Import { module: "env", name: "init_hook", kind: .Func(0u32) },
+        Import {
+            module: "env",
+            name: "g_imp",
+            kind: .Global(GlobalType { content_type: .I32, mutable: false }),
+        },
+    ])
+
+    // Section 3: Function (2 defined functions: func 1 -> type 0, func 2 -> type 1)
+    wb.function_section([0u32, 1u32])
+
+    // Section 4: Table
+    wb.table_section([
+        TableType { element_type: .FuncRef, limits: Limits { min: 2u64, max: .Some(8u64) } },
+        TableType { element_type: .ExternRef, limits: Limits { min: 1u64, max: .None } },
+    ])
+
+    // Section 5: Memory
+    wb.memory_section([
+        MemoryType { limits: Limits { min: 1u64, max: .Some(4u64) } },
+    ])
+
+    // Section 6: Global
+    let g0_init: Vec<u8> = const_i32_bytes(42i32)
+    let g1_init: Vec<u8> = [0x23u8, 0x00u8, 0x0Bu8] // global.get 0; end
+    wb.global_section_raw([
+        (GlobalType { content_type: .I32, mutable: true }, move g0_init),
+        (GlobalType { content_type: .I32, mutable: false }, move g1_init),
+    ])
+
+    // Section 7: Export
+    wb.export_section([
+        Export { name: "pair", kind: .Func, index: 2u32 },
+        Export { name: "mem", kind: .Memory, index: 0u32 },
+        Export { name: "tbl", kind: .Table, index: 0u32 },
+        Export { name: "counter", kind: .Global, index: 1u32 },
+    ])
+
+    // Section 8: Start
+    wb.start_section(1u32)
+
+    // Section 9: Element (active flag 0, passive flag 1, declared flag 3, expr flag 5)
+    let elem_sec: Vec<u8> = []
+    push_leb_u32(mut elem_sec, 4u32)
+    // seg 0: flag 0 (active table 0, func indices)
+    elem_sec.push(0x00u8)
+    elem_sec.push_bytes(const_i32_bytes(0i32).view_of())
+    push_leb_u32(mut elem_sec, 1u32)
+    push_leb_u32(mut elem_sec, 1u32)
+    // seg 1: flag 1 (passive, elemkind 0x00, func indices)
+    elem_sec.push(0x01u8)
+    elem_sec.push(0x00u8)
+    push_leb_u32(mut elem_sec, 1u32)
+    push_leb_u32(mut elem_sec, 2u32)
+    // seg 2: flag 3 (declared, elemkind 0x00, func indices)
+    elem_sec.push(0x03u8)
+    elem_sec.push(0x00u8)
+    push_leb_u32(mut elem_sec, 1u32)
+    push_leb_u32(mut elem_sec, 0u32)
+    // seg 3: flag 5 (passive, externref exprs)
+    elem_sec.push(0x05u8)
+    elem_sec.push(0x6Fu8) // externref
+    push_leb_u32(mut elem_sec, 1u32)
+    elem_sec.push(0xD0u8)
+    elem_sec.push(0x6Fu8)
+    elem_sec.push(0x0Bu8)
+    wb.raw_section(9u8, elem_sec.view_of())
+
+    // Section 12: DataCount (MUST precede Code section 10!)
+    wb.data_count_section(2u32)
+
+    // Section 10: Code
+    let body0: Vec<u8> = encode_func_body([], [0x10u8, 0x00u8, 0x0Bu8]) // call 0; end
+    let body1: Vec<u8> = encode_func_body(
+        [LocalDecl { count: 1u32, ty: .I32 }],
+        [
+            0x20u8, 0x00u8, // local.get 0
+            0x20u8, 0x01u8, // local.get 1
+            0x6Au8, // i32.add
+            0x22u8, 0x02u8, // local.tee 2
+            0x20u8, 0x02u8, // local.get 2
+            0xACu8, // i64.extend_i32_s
+            0x0Bu8, // end
+        ],
+    )
+    wb.code_section_raw([move body0, move body1])
+
+    // Section 11: Data (1 active flag 0 + 1 passive flag 1)
+    let data_sec: Vec<u8> = []
+    push_leb_u32(mut data_sec, 2u32)
+    // active seg 0
+    data_sec.push(0x00u8)
+    data_sec.push_bytes(const_i32_bytes(0i32).view_of())
+    push_wasm_str(mut data_sec, "hello")
+    // passive seg 1
+    data_sec.push(0x01u8)
+    push_wasm_str(mut data_sec, "world")
+    wb.raw_section(11u8, data_sec.view_of())
+
+    // Section 0 (Custom at end): name section
+    let name_payload: Vec<u8> = []
+    let mod_sub: Vec<u8> = []
+    push_wasm_str(mut mod_sub, "demo_mod")
+    push_name_subsection(mut name_payload, 0u8, mod_sub.view_of())
+    let fn_map: Vec<u8> = encode_name_map([
+        NameEntry { index: 0u32, name: "init_hook" },
+        NameEntry { index: 1u32, name: "start_fn" },
+        NameEntry { index: 2u32, name: "pair" },
+    ])
+    push_name_subsection(mut name_payload, 1u8, fn_map.view_of())
+    let loc_map: Vec<u8> = encode_indirect_name_map([
+        IndirectNameEntry {
+            index: 2u32,
+            names: [
+                NameEntry { index: 0u32, name: "lhs" },
+                NameEntry { index: 1u32, name: "rhs" },
+                NameEntry { index: 2u32, name: "sum" },
+            ],
+        },
+    ])
+    push_name_subsection(mut name_payload, 2u8, loc_map.view_of())
+    wb.custom_section("name", name_payload.view_of())
+
+    let wasm: Vec<u8> = wb.finish()
+
+    // Streaming Parser test
+    let payloads: Vec<Payload> = Parser.parse_all(wasm.view_of())?
+    // Version + 13 sections + Custom(name) + End = 16 payloads
+    assert payloads.len() == 16u64
+    assert payloads[0u64] is .Version { version: 1u32, .. }
+    assert payloads[15u64] is .End(_)
+
+    // Full Module + Validator
+    let m: Module = validate(wasm.view_of())?
+    assert m.version == 1u32
+    assert m.types.len() == 2u64
+    assert m.imports.len() == 2u64
+    assert m.functions.len() == 2u64
+    assert m.tables.len() == 2u64
+    assert m.memories.len() == 1u64
+    assert m.globals.len() == 2u64
+    assert m.exports.len() == 4u64
+    assert m.start == .Some(1u32)
+    assert m.elements.len() == 4u64
+    assert m.data_count == .Some(2u32)
+    assert m.codes.len() == 2u64
+    assert m.datas.len() == 2u64
+    assert m.custom_sections.len() == 2u64
+
+    let .Some(ns) = m.names else { assert false }
+    assert ns.module_name == .Some("demo_mod")
+    assert ns.function_names.len() == 3u64
+    assert ns.local_names.len() == 1u64
+    assert ns.local_names[0u64].names[2u64].name == "sum"
+
+    let .Some(prod) = m.producers else { assert false }
+    assert prod.fields.len() == 2u64
+    assert prod.fields[0u64].name == "language"
+    assert prod.fields[0u64].values[0u64].name == "Blood"
+    assert prod.fields[1u64].values[0u64].version == "0.1.0"
+}
+
+test "Parser rejects bad magic, bad version, out-of-order sections, and duplicate sections" {
+    // Bad magic
+    let k1: WasmErrorKind = try {
+        let _ = parse_module([0x01u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k1 == .InvalidMagic
+
+    // Bad version (version 2)
+    let k2: WasmErrorKind = try {
+        let _ = parse_module([0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x02u8, 0x00u8, 0x00u8, 0x00u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k2 == .UnsupportedVersion
+
+    // Duplicate Type section
+    let wb1: WasmBuilder = WasmBuilder.new()
+    wb1.type_section([FuncType.new([], [])])
+    wb1.type_section([FuncType.new([], [])])
+    let k3: WasmErrorKind = try {
+        let _ = parse_module(wb1.finish().view_of())?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k3 == .InvalidSectionOrder
+
+    // DataCount (12) AFTER Code (10) is out of canonical order!
+    let wb2: WasmBuilder = WasmBuilder.new()
+    wb2.type_section([FuncType.new([], [])])
+    wb2.function_section([0u32])
+    wb2.code_section_raw([encode_func_body([], [0x0Bu8])])
+    wb2.data_count_section(0u32)
+    let k4: WasmErrorKind = try {
+        let _ = parse_module(wb2.finish().view_of())?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k4 == .InvalidSectionOrder
+
+    // Unknown section ID 13
+    let wb3: WasmBuilder = WasmBuilder.new()
+    wb3.raw_section(13u8, [0x00u8])
+    let k5: WasmErrorKind = try {
+        let _ = parse_module(wb3.finish().view_of())?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k5 == .InvalidSectionOrder
+}
+
+test "parse_name_section and parse_producers_section reject malformed inputs" {
+    // Name section with out-of-order subsections (1 before 0)
+    let bad_ns: Vec<u8> = []
+    push_name_subsection(mut bad_ns, 1u8, encode_name_map([]).view_of())
+    let msub: Vec<u8> = []
+    push_wasm_str(mut msub, "late")
+    push_name_subsection(mut bad_ns, 0u8, msub.view_of())
+    let k1: WasmErrorKind = try {
+        let _ = parse_name_section(bad_ns.view_of())?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k1 == .InvalidCustomSection
+
+    // Name map with non-ascending indices (5 then 5)
+    let bad_map: Vec<u8> = []
+    push_name_subsection(
+        mut bad_map,
+        1u8,
+        encode_name_map([NameEntry { index: 5u32, name: "a" }, NameEntry { index: 5u32, name: "b" }]).view_of(),
+    )
+    let k2: WasmErrorKind = try {
+        let _ = parse_name_section(bad_map.view_of())?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k2 == .InvalidCustomSection
+
+    // Producers section with invalid field name
+    let bad_prod: Vec<u8> = []
+    push_leb_u32(mut bad_prod, 1u32)
+    push_wasm_str(mut bad_prod, "unknown-field")
+    push_leb_u32(mut bad_prod, 0u32)
+    let k3: WasmErrorKind = try {
+        let _ = parse_producers_section(bad_prod.view_of())?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k3 == .InvalidCustomSection
+}
+
+test "OperatorReader decodes Core, Sign-Extension, 0xFC bulk/sat, and 0xFD SIMD128 instructions" {
+    let code: Vec<u8> = []
+    // Sign-extension 0xC0..0xC4
+    code.push(0x41u8); code.push(0x7Fu8) // i32.const -1
+    code.push(0xC0u8) // i32.extend8_s
+    code.push(0xC1u8) // i32.extend16_s
+    code.push(0xACu8) // i64.extend_i32_s
+    code.push(0xC2u8) // i64.extend8_s
+    code.push(0xC3u8) // i64.extend16_s
+    code.push(0xC4u8) // i64.extend32_s
+    code.push(0x1Au8) // drop
+
+    // 0xFC saturating float-to-int 0..7
+    code.push(0xFCu8); code.push(0x00u8) // i32.trunc_sat_f32_s
+    code.push(0xFCu8); code.push(0x07u8) // i64.trunc_sat_f64_u
+
+    // 0xFC bulk memory & table
+    code.push(0xFCu8); code.push(0x08u8); code.push(0x00u8); code.push(0x00u8) // memory.init 0 0
+    code.push(0xFCu8); code.push(0x09u8); code.push(0x00u8) // data.drop 0
+    code.push(0xFCu8); code.push(0x0Au8); code.push(0x00u8); code.push(0x00u8) // memory.copy 0 0
+    code.push(0xFCu8); code.push(0x0Bu8); code.push(0x00u8) // memory.fill 0
+    code.push(0xFCu8); code.push(0x0Cu8); code.push(0x00u8); code.push(0x00u8) // table.init 0 0
+    code.push(0xFCu8); code.push(0x0Du8); code.push(0x00u8) // elem.drop 0
+    code.push(0xFCu8); code.push(0x0Eu8); code.push(0x00u8); code.push(0x00u8) // table.copy 0 0
+    code.push(0xFCu8); code.push(0x0Fu8); code.push(0x00u8) // table.grow 0
+    code.push(0xFCu8); code.push(0x10u8); code.push(0x00u8) // table.size 0
+    code.push(0xFCu8); code.push(0x11u8); code.push(0x00u8) // table.fill 0
+
+    // 0xFD SIMD128: v128.const, v128.load, i8x16.shuffle, extract_lane, load32_lane, f32x4.add (0xE4 -> LEB 0xE4 0x01)
+    code.push(0xFDu8); push_leb_u32(mut code, 0x0Cu32) // v128.const
+    for i in 0..16u8 { code.push(i) }
+    code.push(0xFDu8); push_leb_u32(mut code, 0x00u32); code.push(0x04u8); code.push(0x10u8) // v128.load align=4 offset=16
+    code.push(0xFDu8); push_leb_u32(mut code, 0x0Du32) // i8x16.shuffle
+    for i in 0..16u8 { code.push(i * 2u8) }
+    code.push(0xFDu8); push_leb_u32(mut code, 0x15u32); code.push(3u8) // i8x16.extract_lane_s 3
+    code.push(0xFDu8); push_leb_u32(mut code, 0x56u32); code.push(0x02u8); code.push(0x04u8); code.push(2u8) // v128.load32_lane
+    code.push(0xFDu8); push_leb_u32(mut code, 0xE4u32) // f32x4.add
+    code.push(0xFDu8); push_leb_u32(mut code, 0xFFu32) // f64x2.convert_low_i32x4_u
+    code.push(0x0Bu8) // end
+
+    let ops: Vec<Operator> = decode_function_operators(
+        BinaryReader.from_bytes(code.view_of()),
+        WasmLimits.default_limits(),
+        OperatorOptions.wasm2(),
+    )?
+    assert ops[1u64] == .I32Extend8S
+    assert ops[6u64] == .I64Extend32S
+    assert ops[8u64] == .I32TruncSatF32S
+    assert ops[9u64] == .I64TruncSatF64U
+    assert ops[10u64] == .MemoryInit { data_index: 0u32, mem: 0u32 }
+    assert ops[19u64] == .TableFill(0u32)
+    assert ops[20u64] is .V128Const(_)
+    assert ops[21u64] == .V128Load(MemArg { align: 4u8, max_align: 4u8, offset: 16u64, memory: 0u32 })
+    assert ops[22u64] is .I8x16Shuffle(_)
+    assert ops[23u64] == .I8x16ExtractLaneS(3u8)
+    assert ops[24u64] == .V128Load32Lane {
+        memarg: MemArg { align: 2u8, max_align: 2u8, offset: 4u64, memory: 0u32 },
+        lane: 2u8,
+    }
+    assert ops[25u64] == .Simd(.F32x4Add)
+    assert ops[26u64] == .Simd(.F64x2ConvertLowI32x4U)
+    assert ops[27u64] == .End
+
+    // Reserved SIMD sub-opcode (0x9A) must fail with InvalidOpcode
+    let bad_simd: Vec<u8> = [0xFDu8, 0x9Au8, 0x01u8, 0x0Bu8]
+    let k_bad: WasmErrorKind = try {
+        let _ = decode_function_operators(
+            BinaryReader.from_bytes(bad_simd.view_of()),
+            WasmLimits.default_limits(),
+            OperatorOptions.wasm2(),
+        )?
+        .InvalidMagic
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k_bad == .InvalidOpcode
+}
+
+test "Parser decodes all 8 Element segment flags (0..=7), all Data flags (0..=2), and all Name subsections (0..=9)" {
+    let wb: WasmBuilder = WasmBuilder.new()
+    wb.type_section([FuncType.new([], [])])
+    wb.function_section([0u32])
+    wb.table_section([
+        TableType { element_type: .FuncRef, limits: Limits { min: 4u64, max: .Some(8u64) } },
+        TableType { element_type: .FuncRef, limits: Limits { min: 4u64, max: .None } },
+        TableType { element_type: .ExternRef, limits: Limits { min: 2u64, max: .None } },
+    ])
+    wb.memory_section([
+        MemoryType { limits: Limits { min: 1u64, max: .Some(2u64) } },
+        MemoryType { limits: Limits { min: 1u64, max: .Some(4u64), shared: true, memory64: false } },
+    ])
+
+    // All 8 element segment flag encodings (0..=7)
+    let elem: Vec<u8> = []
+    push_leb_u32(mut elem, 8u32)
+    // flag 0: active table 0, func indices
+    elem.push(0x00u8)
+    elem.push_bytes(const_i32_bytes(0i32).view_of())
+    push_leb_u32(mut elem, 1u32)
+    push_leb_u32(mut elem, 0u32)
+    // flag 1: passive, elemkind 0x00, func indices
+    elem.push(0x01u8)
+    elem.push(0x00u8)
+    push_leb_u32(mut elem, 1u32)
+    push_leb_u32(mut elem, 0u32)
+    // flag 2: active explicit table 1, elemkind 0x00, func indices
+    elem.push(0x02u8)
+    push_leb_u32(mut elem, 1u32)
+    elem.push_bytes(const_i32_bytes(0i32).view_of())
+    elem.push(0x00u8)
+    push_leb_u32(mut elem, 1u32)
+    push_leb_u32(mut elem, 0u32)
+    // flag 3: declared, elemkind 0x00, func indices
+    elem.push(0x03u8)
+    elem.push(0x00u8)
+    push_leb_u32(mut elem, 1u32)
+    push_leb_u32(mut elem, 0u32)
+    // flag 4: active table 0, funcref exprs
+    elem.push(0x04u8)
+    elem.push_bytes(const_i32_bytes(1i32).view_of())
+    push_leb_u32(mut elem, 1u32)
+    elem.push(0xD2u8)
+    elem.push(0x00u8)
+    elem.push(0x0Bu8)
+    // flag 5: passive, externref exprs
+    elem.push(0x05u8)
+    elem.push(0x6Fu8)
+    push_leb_u32(mut elem, 1u32)
+    elem.push(0xD0u8)
+    elem.push(0x6Fu8)
+    elem.push(0x0Bu8)
+    // flag 6: active explicit table 2, externref exprs
+    elem.push(0x06u8)
+    push_leb_u32(mut elem, 2u32)
+    elem.push_bytes(const_i32_bytes(0i32).view_of())
+    elem.push(0x6Fu8)
+    push_leb_u32(mut elem, 1u32)
+    elem.push(0xD0u8)
+    elem.push(0x6Fu8)
+    elem.push(0x0Bu8)
+    // flag 7: declared, funcref exprs
+    elem.push(0x07u8)
+    elem.push(0x70u8)
+    push_leb_u32(mut elem, 1u32)
+    elem.push(0xD0u8)
+    elem.push(0x70u8)
+    elem.push(0x0Bu8)
+    wb.raw_section(9u8, elem.view_of())
+
+    wb.data_count_section(3u32)
+    wb.code_section_raw([encode_func_body([], [0x0Bu8])])
+
+    // All 3 data segment flag encodings (0, 1, 2)
+    let data: Vec<u8> = []
+    push_leb_u32(mut data, 3u32)
+    // flag 0: active memory 0
+    data.push(0x00u8)
+    data.push_bytes(const_i32_bytes(0i32).view_of())
+    push_wasm_str(mut data, "m0")
+    // flag 1: passive
+    data.push(0x01u8)
+    push_wasm_str(mut data, "psv")
+    // flag 2: active explicit memory 1
+    data.push(0x02u8)
+    push_leb_u32(mut data, 1u32)
+    data.push_bytes(const_i32_bytes(4i32).view_of())
+    push_wasm_str(mut data, "m1")
+    wb.raw_section(11u8, data.view_of())
+
+    // All Name subsections 0..=9
+    let ns_raw: Vec<u8> = []
+    let mod_s: Vec<u8> = []
+    push_wasm_str(mut mod_s, "full_names")
+    push_name_subsection(mut ns_raw, 0u8, mod_s.view_of())
+    push_name_subsection(mut ns_raw, 1u8, encode_name_map([NameEntry { index: 0u32, name: "f0" }]).view_of())
+    push_name_subsection(
+        mut ns_raw,
+        2u8,
+        encode_indirect_name_map([IndirectNameEntry { index: 0u32, names: [NameEntry { index: 0u32, name: "l0" }] }]).view_of(),
+    )
+    push_name_subsection(
+        mut ns_raw,
+        3u8,
+        encode_indirect_name_map([IndirectNameEntry { index: 0u32, names: [NameEntry { index: 0u32, name: "lbl0" }] }]).view_of(),
+    )
+    push_name_subsection(mut ns_raw, 4u8, encode_name_map([NameEntry { index: 0u32, name: "t0" }]).view_of())
+    push_name_subsection(mut ns_raw, 5u8, encode_name_map([NameEntry { index: 0u32, name: "tbl0" }]).view_of())
+    push_name_subsection(mut ns_raw, 6u8, encode_name_map([NameEntry { index: 0u32, name: "mem0" }]).view_of())
+    push_name_subsection(mut ns_raw, 7u8, encode_name_map([NameEntry { index: 0u32, name: "g0" }]).view_of())
+    push_name_subsection(mut ns_raw, 8u8, encode_name_map([NameEntry { index: 0u32, name: "e0" }]).view_of())
+    push_name_subsection(mut ns_raw, 9u8, encode_name_map([NameEntry { index: 0u32, name: "d0" }]).view_of())
+    wb.custom_section("name", ns_raw.view_of())
+
+    let wasm: Vec<u8> = wb.finish()
+    let v_all: Validator = Validator.with_features(WasmFeatures.all())
+    let m: Module = v_all.validate(wasm.view_of())?
+    assert m.elements.len() == 8u64
+    assert m.elements[2u64].kind is .Active { table_index: 1u32, .. }
+    assert m.elements[6u64].kind is .Active { table_index: 2u32, .. }
+    assert m.elements[7u64].kind is .Declared
+    assert m.datas.len() == 3u64
+    assert m.datas[1u64].kind is .Passive
+    assert m.datas[2u64].kind is .Active { memory_index: 1u32, .. }
+
+    let .Some(ns) = m.names else { assert false }
+    assert ns.module_name == .Some("full_names")
+    assert ns.function_names[0u64].name == "f0"
+    assert ns.local_names[0u64].names[0u64].name == "l0"
+    assert ns.label_names[0u64].names[0u64].name == "lbl0"
+    assert ns.type_names[0u64].name == "t0"
+    assert ns.table_names[0u64].name == "tbl0"
+    assert ns.memory_names[0u64].name == "mem0"
+    assert ns.global_names[0u64].name == "g0"
+    assert ns.element_names[0u64].name == "e0"
+    assert ns.data_names[0u64].name == "d0"
+}

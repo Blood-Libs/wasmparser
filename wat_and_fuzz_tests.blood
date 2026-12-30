@@ -1,0 +1,381 @@
+/// Tests for WAT disassembler (`module_to_wat`, `wasm_to_wat`), `ModuleSummary` audit metrics,
+/// and `std.Tape` property/fuzz tests guaranteeing zero traps on arbitrary and mutated binaries.
+namespace wasmparser
+
+priv fn build_rich_sample_module() -> Vec<u8> {
+    let wb: WasmBuilder = WasmBuilder.new()
+    wb.type_section([
+        FuncType.new([.I32, .I32], [.I32]),
+        FuncType.new([], [.F64]),
+    ])
+    wb.import_section([
+        Import { module: "env", name: "log", kind: .Func(0u32) },
+    ])
+    wb.function_section([0u32, 1u32])
+    wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .Some(4u64) } }])
+    wb.global_section_raw([
+        (GlobalType { content_type: .I32, mutable: true }, const_i32_bytes(100i32)),
+    ])
+    wb.export_section([
+        Export { name: "add_and_store", kind: .Func, index: 1u32 },
+        Export { name: "nan_val", kind: .Func, index: 2u32 },
+        Export { name: "memory", kind: .Memory, index: 0u32 },
+    ])
+
+    // func 1: add_and_store(a: i32, b: i32) -> i32
+    let f1_code: Vec<u8> = [
+        0x20u8, 0x00u8, // local.get 0
+        0x20u8, 0x01u8, // local.get 1
+        0x6Au8, // i32.add
+        0x22u8, 0x02u8, // local.tee 2
+        0x41u8, 0x00u8, // i32.const 0
+        0x20u8, 0x02u8, // local.get 2
+        0x36u8, 0x02u8, 0x08u8, // i32.store offset=8 (natural align=4 omitted)
+        0x0Bu8, // end
+    ]
+    let b1: Vec<u8> = encode_func_body([LocalDecl { count: 1u32, ty: .I32 }], f1_code.view_of())
+
+    // func 2: nan_val() -> f64 (tests special float formatting: -inf, nan, -0.0)
+    let f2_code: Vec<u8> = []
+    f2_code.push(0x44u8); push_u64_le(mut f2_code, 0xFFF0_0000_0000_0000u64) // f64.const -inf
+    f2_code.push(0x1Au8) // drop
+    f2_code.push(0x44u8); push_u64_le(mut f2_code, 0x8000_0000_0000_0000u64) // f64.const -0.0
+    f2_code.push(0x1Au8) // drop
+    f2_code.push(0x44u8); push_u64_le(mut f2_code, 0x7FF8_0000_0000_0000u64) // f64.const nan
+    f2_code.push(0x0Bu8)
+    let b2: Vec<u8> = encode_func_body([], f2_code.view_of())
+
+    wb.code_section_raw([move b1, move b2])
+
+    // Data segment with printable + binary bytes
+    let data_sec: Vec<u8> = []
+    push_leb_u32(mut data_sec, 1u32)
+    data_sec.push(0x00u8)
+    data_sec.push_bytes(const_i32_bytes(0i32).view_of())
+    push_leb_u32(mut data_sec, 4u32)
+    data_sec.push(0x48u8); data_sec.push(0x69u8); data_sec.push(0x00u8); data_sec.push(0xFFu8)
+    wb.raw_section(11u8, data_sec.view_of())
+
+    // Custom `name` section
+    let ns: Vec<u8> = []
+    let mod_n: Vec<u8> = []
+    push_wasm_str(mut mod_n, "math_mod")
+    push_name_subsection(mut ns, 0u8, mod_n.view_of())
+    push_name_subsection(
+        mut ns,
+        1u8,
+        encode_name_map([
+            NameEntry { index: 0u32, name: "log" },
+            NameEntry { index: 1u32, name: "add_and_store" },
+            NameEntry { index: 2u32, name: "nan_val" },
+        ]).view_of(),
+    )
+    push_name_subsection(
+        mut ns,
+        2u8,
+        encode_indirect_name_map([
+            IndirectNameEntry {
+                index: 1u32,
+                names: [
+                    NameEntry { index: 0u32, name: "x" },
+                    NameEntry { index: 1u32, name: "y" },
+                    NameEntry { index: 2u32, name: "tmp" },
+                ],
+            },
+        ]).view_of(),
+    )
+    wb.custom_section("name", ns.view_of())
+    wb.finish()
+}
+
+test "WAT disassembler renders named module, functions, locals, memargs, special floats, and escaped data" {
+    let wasm: Vec<u8> = build_rich_sample_module()
+    let m: Module = validate(wasm.view_of())?
+    let wat: str = module_to_wat(m)
+
+    assert wat.starts_with("(module $$math_mod\n")
+    assert wat.contains("(type (;0;) (func (param i32 i32) (result i32)))")
+    assert wat.contains("(import \"env\" \"log\" (func $$log (type 0)))")
+    assert wat.contains("(func $$add_and_store (type 0) (param $$x i32) (param $$y i32) (result i32)")
+    assert wat.contains("(local $$tmp i32)")
+    assert wat.contains("i32.store offset=8")
+    assert wat.contains("f64.const -inf")
+    assert wat.contains("f64.const -0.0")
+    assert wat.contains("f64.const nan")
+    assert wat.contains("(export \"add_and_store\" (func 1))")
+    assert wat.contains("(data (;0;) (i32.const 0) \"Hi\\00\\ff\")")
+    assert wat.ends_with(")")
+
+    // Convenience helper matches module_to_wat
+    assert wasm_to_wat(wasm.view_of())? == wat
+
+    // Minimal empty module renders as "(module)"
+    let empty_wasm: Vec<u8> = WasmBuilder.new().finish()
+    assert wasm_to_wat(empty_wasm.view_of())? == "(module)"
+}
+
+test "ModuleSummary accurately audits counts, code/data/custom sizes, names, SIMD, and bulk memory" {
+    let wasm: Vec<u8> = build_rich_sample_module()
+    let summary: ModuleSummary = summarize_bytes(wasm.view_of())?
+    assert summary.version == 1u32
+    assert summary.type_count == 2u32
+    assert summary.import_count == 1u32
+    assert summary.imported_func_count == 1u32
+    assert summary.defined_func_count == 2u32
+    assert summary.memory_count == 1u32
+    assert summary.global_count == 1u32
+    assert summary.export_count == 3u32
+    assert !summary.has_start
+    assert summary.data_count == 1u32
+    assert summary.total_data_bytes == 4u64
+    assert summary.total_code_bytes > 0u64
+    assert summary.total_instructions == 14u64
+    assert summary.custom_section_count == 1u32
+    assert summary.has_name_section
+    assert !summary.has_producers_section
+    assert summary.module_name == .Some("math_mod")
+    assert !summary.uses_simd
+    assert !summary.uses_bulk_memory
+
+    // SIMD + bulk-memory detection
+    let wb: WasmBuilder = WasmBuilder.new()
+    wb.type_section([FuncType.new([], [.V128])])
+    wb.function_section([0u32])
+    wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .None } }])
+    wb.data_count_section(0u32)
+    let code: Vec<u8> = []
+    code.push(0xFDu8); push_leb_u32(mut code, 0x0Cu32) // v128.const
+    for i in 0..16u8 { code.push(i) }
+    code.push(0x0Bu8)
+    wb.code_section_raw([encode_func_body([], code.view_of())])
+    let simd_wasm: Vec<u8> = wb.finish()
+    let s2: ModuleSummary = summarize_bytes(simd_wasm.view_of())?
+    assert s2.uses_simd
+    assert s2.uses_bulk_memory
+    let wat2: str = wasm_to_wat(simd_wasm.view_of())?
+    assert wat2.contains("v128.const i8x16 0x00 0x01")
+}
+
+// ---------------------------------------------------------------------------
+// Property / Fuzz Tests (`std.Tape`): 0 Traps on Arbitrary & Mutated Binaries
+// ---------------------------------------------------------------------------
+
+priv fn check_untrusted_wasm_invariants(bytes: [u8]) -> bool {
+    let strict_limits: WasmLimits = WasmLimits {
+        max_types: 256u32,
+        max_functions: 256u32,
+        max_imports: 256u32,
+        max_exports: 256u32,
+        max_globals: 256u32,
+        max_tables: 64u32,
+        max_memories: 16u32,
+        max_element_segments: 128u32,
+        max_data_segments: 128u32,
+        max_table_entries: 1024u32,
+        max_string_size: 4096u32,
+        max_function_size: 16_384u32,
+        max_function_locals: 512u32,
+        max_function_params: 64u32,
+        max_function_results: 64u32,
+        max_br_table_size: 256u32,
+        max_control_depth: 64u32,
+        max_custom_sections: 64u32,
+    }
+    let parsed: Option<Module> = try {
+        .Some(parse_module_with_limits(bytes, strict_limits)?)
+    } catch {
+        WasmError { .. } => .None,
+    }
+    match parsed {
+        .Some(m) => {
+            let v: Validator = Validator.with_limits(strict_limits)
+            let _ = try {
+                v.validate_module(m)?
+                true
+            } catch {
+                WasmError { .. } => false,
+            }
+            let wat: str = module_to_wat(m)
+            let summary: ModuleSummary = summarize_module(m)
+            wat.starts_with("(module") && wat.ends_with(")") && summary.version == WASM_VERSION_1
+        }
+        .None => true,
+    }
+}
+
+test "fuzz: arbitrary random bytes never trap parser, validator, WAT, or summary" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(96u64)
+    let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+    for _ in 0..len {
+        buf.push(t.pick(256u64).to_u8())
+    }
+    assert check_untrusted_wasm_invariants(buf.view_of())
+}
+
+test "fuzz: valid WASM header with random section payloads never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: Vec<u8> = [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8]
+    let num_sections: u64 = t.pick(6u64)
+    for _ in 0..num_sections {
+        let sec_id: u8 = t.pick(14u64).to_u8()
+        let body_len: u64 = t.pick(28u64)
+        let body: Vec<u8> = Vec.with_capacity<u8>(body_len)
+        for _ in 0..body_len {
+            body.push(t.pick(256u64).to_u8())
+        }
+        push_raw_section(mut buf, sec_id, body.view_of())
+    }
+    assert check_untrusted_wasm_invariants(buf.view_of())
+}
+
+test "WAT disassembler indents nested control blocks and formats br_table, call_indirect, typed select, f32 specials, and SIMD" {
+    let wb: WasmBuilder = WasmBuilder.new()
+    wb.type_section([
+        FuncType.new([.I32], [.I32]),
+        FuncType.new([], []),
+    ])
+    wb.function_section([0u32, 1u32])
+    wb.table_section([TableType { element_type: .FuncRef, limits: Limits { min: 1u64, max: .None } }])
+    wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .None } }])
+    wb.start_section(1u32)
+
+    let elem: Vec<u8> = [0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8]
+    wb.raw_section(9u8, elem.view_of())
+
+    let body0: Vec<u8> = []
+    // block (result i32) / loop / if (result i32) ... else ... end / br_table / end / end
+    body0.push(0x02u8)
+    body0.push(0x7Fu8) // block (result i32)
+    body0.push(0x03u8)
+    body0.push(0x40u8) // loop
+    body0.push(0x20u8)
+    body0.push(0x00u8) // local.get 0
+    body0.push(0x04u8)
+    body0.push(0x7Fu8) // if (result i32)
+    // f32.const nan:0x12345; drop
+    body0.push(0x43u8)
+    push_u32_le(mut body0, 0x7FC1_2345u32)
+    body0.push(0x1Au8)
+    // typed select (result funcref)
+    body0.push(0xD0u8)
+    body0.push(0x70u8)
+    body0.push(0xD2u8)
+    body0.push(0x00u8)
+    body0.push(0x20u8)
+    body0.push(0x00u8)
+    body0.push(0x1Cu8)
+    body0.push(0x01u8)
+    body0.push(0x70u8)
+    body0.push(0xD1u8) // ref.is_null -> i32
+    body0.push(0x05u8) // else
+    // call_indirect (type 0)
+    body0.push(0x41u8)
+    body0.push(0x01u8)
+    body0.push(0x41u8)
+    body0.push(0x00u8)
+    body0.push(0x11u8)
+    body0.push(0x00u8)
+    body0.push(0x00u8)
+    body0.push(0x0Bu8) // end if
+    // br_table 1 1
+    body0.push(0x20u8)
+    body0.push(0x00u8)
+    body0.push(0x0Eu8)
+    body0.push(0x01u8)
+    body0.push(0x01u8)
+    body0.push(0x01u8)
+    body0.push(0x0Bu8) // end loop
+    body0.push(0x00u8) // unreachable (loop never falls through)
+    body0.push(0x0Bu8) // end block
+    body0.push(0x0Bu8) // end func
+
+    let body1: Vec<u8> = []
+    body1.push(0x41u8)
+    body1.push(0x00u8)
+    body1.push(0xFDu8)
+    push_leb_u32(mut body1, 0x0Cu32) // v128.const
+    for i in 0..16u8 { body1.push(i) }
+    body1.push(0xFDu8)
+    push_leb_u32(mut body1, 0x56u32) // v128.load32_lane align=2 offset=4 lane=1
+    body1.push(0x02u8)
+    body1.push(0x04u8)
+    body1.push(0x01u8)
+    body1.push(0xFDu8)
+    push_leb_u32(mut body1, 0x0Cu32) // v128.const
+    for i in 0..16u8 { body1.push(i) }
+    body1.push(0xFDu8)
+    push_leb_u32(mut body1, 0x0Du32) // i8x16.shuffle
+    for i in 0..16u8 { body1.push(i) }
+    body1.push(0x1Au8) // drop
+    body1.push(0x0Bu8) // end func
+
+    wb.code_section_raw([
+        encode_func_body([], body0.view_of()),
+        encode_func_body([], body1.view_of()),
+    ])
+
+    let wasm: Vec<u8> = wb.finish()
+    let m: Module = validate(wasm.view_of())?
+    let wat: str = module_to_wat(m)
+    assert wat.contains("    block (result i32)\n      loop\n")
+    assert wat.contains("f32.const nan:0x412345")
+    assert wat.contains("select (result funcref)")
+    assert wat.contains("call_indirect (type 0)")
+    assert wat.contains("br_table 1 1")
+    assert wat.contains("(start 1)")
+    assert wat.contains("v128.load32_lane offset=4 1")
+    assert wat.contains("i8x16.shuffle 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15")
+}
+
+test "fuzz: mutated valid WebAssembly 2.0 binary never traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: Vec<u8> = build_rich_sample_module()
+    let mutations: u64 = 1u64 + t.pick(8u64)
+    for _ in 0..mutations {
+        let action: u64 = t.pick(3u64)
+        if action == 0u64 && !buf.is_empty() {
+            let idx: u64 = t.pick(buf.len())
+            let val: u8 = t.pick(256u64).to_u8()
+            let _ = std.Vec.replace(mut buf, idx, val) catch { NotFound {} => 0u8 }
+        } else if action == 1u64 && buf.len() > 8u64 {
+            let new_len: u64 = t.pick(buf.len())
+            buf.truncate(new_len)
+        } else {
+            buf.push(t.pick(256u64).to_u8())
+        }
+    }
+    assert check_untrusted_wasm_invariants(buf.view_of())
+}
+
+test "fuzz: random opcode streams (Core, 0xFC, 0xFD SIMD) inside valid module scaffold never trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let wb: WasmBuilder = WasmBuilder.new()
+    wb.type_section([FuncType.new([.I32, .I64], [.I32])])
+    wb.function_section([0u32])
+    wb.table_section([TableType { element_type: .FuncRef, limits: Limits { min: 2u64, max: .Some(4u64) } }])
+    wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .Some(2u64) } }])
+    wb.global_section_raw([(GlobalType { content_type: .I32, mutable: true }, const_i32_bytes(0i32))])
+    wb.data_count_section(1u32)
+
+    let body_len: u64 = t.pick(40u64)
+    let code: Vec<u8> = Vec.with_capacity<u8>(body_len + 1u64)
+    for _ in 0..body_len {
+        let mode: u64 = t.pick(5u64)
+        if mode == 0u64 {
+            code.push(0xFCu8)
+            code.push(t.pick(24u64).to_u8())
+        } else if mode == 1u64 {
+            code.push(0xFDu8)
+            push_leb_u32(mut code, t.pick(260u64).to_u32())
+        } else {
+            code.push(t.pick(256u64).to_u8())
+        }
+    }
+    code.push(0x0Bu8)
+    wb.code_section_raw([encode_func_body([LocalDecl { count: 2u32, ty: .V128 }], code.view_of())])
+    let data: Vec<u8> = [0x01u8, 0x01u8, 0x02u8, 0x61u8, 0x62u8]
+    wb.raw_section(11u8, data.view_of())
+    let wasm: Vec<u8> = wb.finish()
+    assert check_untrusted_wasm_invariants(wasm.view_of())
+}

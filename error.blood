@@ -1,0 +1,205 @@
+/// Error types, byte ranges, feature flags, and anti-DoS resource limits for WebAssembly parsing
+/// and validation.
+namespace wasmparser
+
+/// Byte offset range `[start, end)` relative to the start of the WebAssembly binary.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Construct a byte range `[start, end)`.
+@inline
+pub fn ByteRange.new(start: u64, end: u64) -> ByteRange {
+    ByteRange { start, end }
+}
+
+/// Empty zero range `[0, 0)`.
+@inline
+pub fn ByteRange.zero() -> ByteRange {
+    ByteRange { start: 0u64, end: 0u64 }
+}
+
+/// Length in bytes of this range (`0` if `end <= start`).
+@inline
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end > r.start { r.end - r.start } else { 0u64 }
+}
+
+/// Categorized error kind for WebAssembly binary decoding and module validation.
+@derive(Copy, Eq, Show)
+pub enum WasmErrorKind {
+    /// Unexpected end of input before completing a field, section, or instruction.
+    UnexpectedEof,
+    /// Missing or invalid `\0asm` magic number.
+    InvalidMagic,
+    /// Unsupported WebAssembly binary version (expected `1`).
+    UnsupportedVersion,
+    /// LEB128 integer encoding exceeded maximum byte length (continuation bit set on final byte).
+    IntegerTooLong,
+    /// LEB128 integer value overflowed its target bit width or had non-canonical unused high bits.
+    IntegerOverflow,
+    /// Invalid UTF-8 byte sequence in a WebAssembly name or string.
+    InvalidUtf8,
+    /// Unknown or malformed section ID, duplicate known section, or section out of canonical order.
+    InvalidSectionOrder,
+    /// Declared section size does not match parsed contents or trailing bytes remain.
+    SectionSizeMismatch,
+    /// Invalid leading byte, type tag, flags byte, or reserved immediate byte.
+    InvalidEncoding,
+    /// Unknown or illegal opcode or prefixed sub-opcode (`0xFC` / `0xFD`).
+    InvalidOpcode,
+    /// Unmatched control structure (`else` outside `if`, unclosed block, trailing ops after `end`).
+    ControlFlowMismatch,
+    /// Operand stack underflow or type mismatch during instruction or expression validation.
+    TypeMismatch,
+    /// Index out of bounds (type, function, table, memory, global, local, label, elem, data, lane).
+    IndexOutOfBounds,
+    /// Memory alignment exceeds natural alignment of load/store instruction or offset out of range.
+    InvalidAlignment,
+    /// Attempt to mutate an immutable global or reference an invalid global in a constant expression.
+    ImmutableGlobal,
+    /// Non-constant instruction inside a constant expression (global/elem/data initializer).
+    InvalidConstExpr,
+    /// Duplicate export name in the export section.
+    DuplicateExport,
+    /// Invalid start function signature (must be `[] -> []`).
+    InvalidStartFunction,
+    /// Function section count disagrees with code section count.
+    FunctionCodeCountMismatch,
+    /// DataCount section disagrees with Data section count, or bulk-memory data op lacks DataCount.
+    DataCountMismatch,
+    /// Invalid memory or table limits (`initial > maximum`, shared without max, > 65536 mem32 pages).
+    InvalidLimits,
+    /// Reference to an undeclared function index in `ref.func`.
+    UndeclaredFunctionReference,
+    /// Feature required by binary construct is disabled in `WasmFeatures`.
+    FeatureDisabled,
+    /// Input exceeded a configured anti-DoS `WasmLimits` bound.
+    LimitExceeded,
+    /// Malformed custom subsection (`name` or `producers`).
+    InvalidCustomSection,
+}
+
+/// A WebAssembly binary decoding or validation error carrying the byte offset in the input stream.
+@derive(Eq, Show)
+pub struct WasmError {
+    pub kind: WasmErrorKind,
+    pub offset: u64,
+    pub message: str,
+}
+
+/// Construct a new `WasmError`.
+pub fn WasmError.new(kind: WasmErrorKind, offset: u64, message: str) -> WasmError {
+    WasmError { kind, offset, message: message.clone() }
+}
+
+/// WebAssembly feature toggles controlling which post-MVP proposals are accepted during validation.
+/// All WebAssembly 2.0 core features are enabled by default.
+@derive(Copy, Eq, Show)
+pub struct WasmFeatures {
+    pub multi_value: bool = true,
+    pub bulk_memory: bool = true,
+    pub reference_types: bool = true,
+    pub sign_extension: bool = true,
+    pub saturating_float_to_int: bool = true,
+    pub mutable_global: bool = true,
+    pub simd: bool = true,
+    pub multi_memory: bool = false,
+    pub memory64: bool = false,
+    pub threads: bool = false,
+}
+
+/// Default WebAssembly 2.0 feature set (MVP + multi-value, bulk-memory, reference-types,
+/// sign-extension, saturating-float-to-int, mutable-global, simd128).
+pub fn WasmFeatures.wasm2() -> WasmFeatures {
+    WasmFeatures {
+        multi_value: true,
+        bulk_memory: true,
+        reference_types: true,
+        sign_extension: true,
+        saturating_float_to_int: true,
+        mutable_global: true,
+        simd: true,
+        multi_memory: false,
+        memory64: false,
+        threads: false,
+    }
+}
+
+/// Strict WebAssembly 1.0 MVP feature set (all post-MVP proposals disabled).
+pub fn WasmFeatures.mvp() -> WasmFeatures {
+    WasmFeatures {
+        multi_value: false,
+        bulk_memory: false,
+        reference_types: false,
+        sign_extension: false,
+        saturating_float_to_int: false,
+        mutable_global: false,
+        simd: false,
+        multi_memory: false,
+        memory64: false,
+        threads: false,
+    }
+}
+
+/// WebAssembly 2.0 plus multi-memory, memory64, and shared memory (threads) limits flags.
+pub fn WasmFeatures.all() -> WasmFeatures {
+    WasmFeatures {
+        multi_value: true,
+        bulk_memory: true,
+        reference_types: true,
+        sign_extension: true,
+        saturating_float_to_int: true,
+        mutable_global: true,
+        simd: true,
+        multi_memory: true,
+        memory64: true,
+        threads: true,
+    }
+}
+
+/// Anti-DoS structural and resource limits aligned with WebAssembly engine conventions
+/// and `wasmparser::limits`.
+@derive(Eq, Show)
+pub struct WasmLimits {
+    pub max_types: u32 = 1_000_000u32,
+    pub max_functions: u32 = 1_000_000u32,
+    pub max_imports: u32 = 1_000_000u32,
+    pub max_exports: u32 = 1_000_000u32,
+    pub max_globals: u32 = 1_000_000u32,
+    pub max_tables: u32 = 100_000u32,
+    pub max_memories: u32 = 100u32,
+    pub max_element_segments: u32 = 100_000u32,
+    pub max_data_segments: u32 = 100_000u32,
+    pub max_table_entries: u32 = 10_000_000u32,
+    pub max_string_size: u32 = 100_000u32,
+    pub max_function_size: u32 = 7_654_321u32,
+    pub max_function_locals: u32 = 50_000u32,
+    pub max_function_params: u32 = 1_000u32,
+    pub max_function_results: u32 = 1_000u32,
+    pub max_br_table_size: u32 = 1_000_000u32,
+    pub max_control_depth: u32 = 1_024u32,
+    pub max_custom_sections: u32 = 10_000u32,
+}
+
+/// Default engine-aligned WebAssembly limits.
+pub fn WasmLimits.default_limits() -> WasmLimits {
+    WasmLimits {}
+}
+
+/// Maximum number of 64 KiB pages in a 32-bit WebAssembly linear memory (`2^16 = 65536`).
+pub const MAX_MEMORY32_PAGES: u64 = 65_536u64
+
+/// Maximum number of 64 KiB pages in a 64-bit WebAssembly linear memory (`2^48`).
+pub const MAX_MEMORY64_PAGES: u64 = 281_474_976_710_656u64
+
+/// WebAssembly binary magic header `\0asm`.
+pub const WASM_MAGIC_0: u8 = 0x00u8
+pub const WASM_MAGIC_1: u8 = 0x61u8
+pub const WASM_MAGIC_2: u8 = 0x73u8
+pub const WASM_MAGIC_3: u8 = 0x6Du8
+
+/// WebAssembly binary format version 1.
+pub const WASM_VERSION_1: u32 = 1u32

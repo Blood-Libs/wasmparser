@@ -1,0 +1,13 @@
+/// `wasmparser`: pure-Blood WebAssembly 2.0 binary parser, streaming section reader,
+/// operand-stack module validator, WAT disassembler, and module inspector.
+/// Covers Core Spec + Multi-value + Bulk Memory + Sign-Extension + Non-trapping
+/// Float-to-Int + Reference Types + Mutable Globals + SIMD128 + Custom Sections
+/// (`name`, `producers`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "wasmparser"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

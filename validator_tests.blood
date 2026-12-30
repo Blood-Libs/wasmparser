@@ -1,0 +1,581 @@
+/// Comprehensive positive and negative validation tests for `Validator`:
+/// polymorphic stack after `unreachable`/`br`/`br_table`/`return`, multi-value blocks,
+/// alignment checks, global mutability, constant expressions, `DataCount`, `start`,
+/// `select` vs `typed select`, `ref.func` declaration checking, SIMD128 lane bounds,
+/// feature gating, and anti-DoS `WasmLimits`.
+namespace wasmparser
+
+priv fn build_single_func_module(
+    params: [ValType],
+    results: [ValType],
+    locals: [LocalDecl],
+    code: [u8],
+    with_mem: bool,
+) -> Vec<u8> {
+    let wb: WasmBuilder = WasmBuilder.new()
+    let p_vec: Vec<ValType> = []
+    for p in params { p_vec.push(p) }
+    let r_vec: Vec<ValType> = []
+    for r in results { r_vec.push(r) }
+    wb.type_section([FuncType.new(move p_vec, move r_vec)])
+    wb.function_section([0u32])
+    if with_mem {
+        wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .Some(2u64) } }])
+    }
+    wb.code_section_raw([encode_func_body(locals, code)])
+    wb.finish()
+}
+
+priv fn expect_validate_err(bytes: [u8], expected: WasmErrorKind) {
+    let got: Option<WasmErrorKind> = try {
+        let _ = validate(bytes)?
+        .None
+    } catch {
+        WasmError { kind, .. } => .Some(kind),
+    }
+    assert got == .Some(expected)
+}
+
+test "Validator accepts polymorphic stack after unreachable, br, br_table, and return" {
+    // Function () -> (i32, f64): unreachable makes stack polymorphic for any ops before end
+    let code1: Vec<u8> = [
+        0x00u8, // unreachable
+        0x6Au8, // i32.add (pops two polymorphic unknowns, pushes i32)
+        0x1Au8, // drop
+        0x1Bu8, // select (pops i32 + 2 unknowns, pushes unknown)
+        0x0Bu8, // end (satisfies [i32, f64] via polymorphic stack!)
+    ]
+    let m1: Vec<u8> = build_single_func_module([], [.I32, .F64], [], code1.view_of(), false)
+    let _ = validate(m1.view_of())?
+
+    // Unreachable followed by concrete type mismatch MUST still be rejected!
+    // unreachable; i64.const 1; i32.add; end  -> i32.add expects i32 on top, sees Known(i64)!
+    let bad_poly: Vec<u8> = [
+        0x00u8, // unreachable
+        0x42u8, 0x01u8, // i64.const 1
+        0x6Au8, // i32.add -> TypeMismatch!
+        0x0Bu8,
+    ]
+    expect_validate_err(build_single_func_module([], [.I32], [], bad_poly.view_of(), false).view_of(), .TypeMismatch)
+
+    // Nested block + loop + if/else + br_table + return
+    // (func (param i32) (result i32)
+    //   block (result i32)
+    //     block (result i32)
+    //       local.get 0
+    //       i32.const 10
+    //       local.get 0
+    //       br_table 0 1 0
+    //       i64.const 99  ;; unreachable after br_table
+    //       drop
+    //     end
+    //     return
+    //   end)
+    let code2: Vec<u8> = [
+        0x02u8, 0x7Fu8, // block (result i32)
+        0x02u8, 0x7Fu8, // block (result i32)
+        0x41u8, 0x0Au8, // i32.const 10 (value for br_table)
+        0x20u8, 0x00u8, // local.get 0 (selector for br_table)
+        0x0Eu8, 0x02u8, 0x00u8, 0x01u8, 0x00u8, // br_table [0, 1] default 0
+        0x42u8, 0x01u8, // i64.const 1 (dead code after br_table)
+        0x1Au8, // drop
+        0x0Bu8, // end inner block
+        0x0Fu8, // return (consumes i32, marks outer block unreachable)
+        0x0Bu8, // end outer block
+        0x0Bu8, // end func
+    ]
+    let m2: Vec<u8> = build_single_func_module([.I32], [.I32], [], code2.view_of(), false)
+    let _ = validate(m2.view_of())?
+}
+
+test "Validator accepts multi-value block types, loops with params, and if/else" {
+    let wb: WasmBuilder = WasmBuilder.new()
+    // type 0: (i32, i32) -> (i32, i32)
+    wb.type_section([FuncType.new([.I32, .I32], [.I32, .I32])])
+    wb.function_section([0u32])
+    // Swap two i32 values via multi-value if/else block of type 0
+    let body: Vec<u8> = [
+        0x20u8, 0x00u8, // local.get 0
+        0x20u8, 0x01u8, // local.get 1
+        0x20u8, 0x00u8, // condition
+        0x04u8, 0x00u8, // if (type 0) : [i32, i32] -> [i32, i32]
+        0x6Au8, // i32.add -> [i32]
+        0x41u8, 0x01u8, // i32.const 1 -> [i32, i32]
+        0x05u8, // else (restores [i32, i32] params!)
+        0x6Bu8, // i32.sub -> [i32]
+        0x41u8, 0x02u8, // i32.const 2 -> [i32, i32]
+        0x0Bu8, // end if
+        0x0Bu8, // end func
+    ]
+    wb.code_section_raw([encode_func_body([], body.view_of())])
+    let _ = validate(wb.finish().view_of())?
+}
+
+test "Validator detects stack underflow, type mismatch, excess values, bad if-without-else, and br_table arity" {
+    // Stack underflow: i32.add with only 1 value
+    expect_validate_err(
+        build_single_func_module([], [.I32], [], [0x41u8, 0x01u8, 0x6Au8, 0x0Bu8], false).view_of(),
+        .TypeMismatch,
+    )
+
+    // Excess values left on stack at end
+    expect_validate_err(
+        build_single_func_module([], [.I32], [], [0x41u8, 0x01u8, 0x41u8, 0x02u8, 0x0Bu8], false).view_of(),
+        .TypeMismatch,
+    )
+
+    // Type mismatch (returns i64 where i32 expected)
+    expect_validate_err(
+        build_single_func_module([], [.I32], [], [0x42u8, 0x05u8, 0x0Bu8], false).view_of(),
+        .TypeMismatch,
+    )
+
+    // `if (result i32)` without `else` is invalid (params [] != results [i32])
+    let bad_if: Vec<u8> = [
+        0x41u8, 0x01u8, // cond
+        0x04u8, 0x7Fu8, // if (result i32)
+        0x41u8, 0x07u8, // i32.const 7
+        0x0Bu8, // end if (no else!)
+        0x0Bu8, // end func
+    ]
+    expect_validate_err(build_single_func_module([], [.I32], [], bad_if.view_of(), false).view_of(), .TypeMismatch)
+
+    // br_table with targets of differing arities (0 -> [], 1 -> [i32])
+    let bad_brt: Vec<u8> = [
+        0x02u8, 0x40u8, // block []
+        0x41u8, 0x00u8, // selector
+        0x0Eu8, 0x01u8, 0x00u8, 0x01u8, // br_table [0] default 1 (arity 0 vs 1!)
+        0x0Bu8,
+        0x41u8, 0x00u8,
+        0x0Bu8,
+    ]
+    expect_validate_err(build_single_func_module([], [.I32], [], bad_brt.view_of(), false).view_of(), .TypeMismatch)
+
+    // Branch depth out of bounds
+    expect_validate_err(
+        build_single_func_module([], [], [], [0x0Cu8, 0x05u8, 0x0Bu8], false).view_of(),
+        .IndexOutOfBounds,
+    )
+}
+
+test "Validator enforces MemArg alignment, global mutability, and constant expression rules" {
+    // Valid i32.load with align=2 (natural 4 bytes)
+    let ok_load: Vec<u8> = [0x41u8, 0x00u8, 0x28u8, 0x02u8, 0x00u8, 0x0Bu8]
+    let _ = validate(build_single_func_module([], [.I32], [], ok_load.view_of(), true).view_of())?
+
+    // Invalid i32.load with align=3 (8 > 4 bytes natural alignment)
+    let bad_align: Vec<u8> = [0x41u8, 0x00u8, 0x28u8, 0x03u8, 0x00u8, 0x0Bu8]
+    expect_validate_err(build_single_func_module([], [.I32], [], bad_align.view_of(), true).view_of(), .InvalidAlignment)
+
+    // Invalid v128.load with align=5 (32 > 16 bytes natural alignment)
+    let bad_simd_align: Vec<u8> = [0x41u8, 0x00u8, 0xFDu8, 0x00u8, 0x05u8, 0x00u8, 0x1Au8, 0x0Bu8]
+    expect_validate_err(build_single_func_module([], [], [], bad_simd_align.view_of(), true).view_of(), .InvalidAlignment)
+
+    // global.set on immutable global must fail with ImmutableGlobal
+    let wb_glob: WasmBuilder = WasmBuilder.new()
+    wb_glob.type_section([FuncType.new([], [])])
+    wb_glob.function_section([0u32])
+    wb_glob.global_section_raw([(GlobalType { content_type: .I32, mutable: false }, const_i32_bytes(1i32))])
+    wb_glob.code_section_raw([encode_func_body([], [0x41u8, 0x02u8, 0x24u8, 0x00u8, 0x0Bu8])])
+    expect_validate_err(wb_glob.finish().view_of(), .ImmutableGlobal)
+
+    // Non-constant instruction (i32.add) in global initializer must fail with InvalidConstExpr
+    let wb_const: WasmBuilder = WasmBuilder.new()
+    wb_const.global_section_raw([
+        (GlobalType { content_type: .I32, mutable: false }, [0x41u8, 0x01u8, 0x41u8, 0x02u8, 0x6Au8, 0x0Bu8]),
+    ])
+    expect_validate_err(wb_const.finish().view_of(), .InvalidConstExpr)
+
+    // global.get of mutable imported global in const_expr must fail with ImmutableGlobal
+    let wb_mut_init: WasmBuilder = WasmBuilder.new()
+    wb_mut_init.import_section([
+        Import { module: "e", name: "g", kind: .Global(GlobalType { content_type: .I32, mutable: true }) },
+    ])
+    wb_mut_init.global_section_raw([
+        (GlobalType { content_type: .I32, mutable: false }, [0x23u8, 0x00u8, 0x0Bu8]),
+    ])
+    expect_validate_err(wb_mut_init.finish().view_of(), .ImmutableGlobal)
+}
+
+test "Validator enforces DataCount consistency, bulk memory, select typing, ref.func declarations, start, and duplicate exports" {
+    // DataCount mismatch (DataCount=2, actual Data segments=1)
+    let wb_dc: WasmBuilder = WasmBuilder.new()
+    wb_dc.memory_section([MemoryType { limits: Limits { min: 1u64, max: .None } }])
+    wb_dc.data_count_section(2u32)
+    let data1: Vec<u8> = [0x01u8, 0x01u8, 0x02u8, 0x41u8, 0x42u8] // 1 passive segment "AB"
+    wb_dc.raw_section(11u8, data1.view_of())
+    expect_validate_err(wb_dc.finish().view_of(), .DataCountMismatch)
+
+    // memory.init without DataCount section must fail with DataCountMismatch
+    let wb_no_dc: WasmBuilder = WasmBuilder.new()
+    wb_no_dc.type_section([FuncType.new([], [])])
+    wb_no_dc.function_section([0u32])
+    wb_no_dc.memory_section([MemoryType { limits: Limits { min: 1u64, max: .None } }])
+    wb_no_dc.code_section_raw([
+        encode_func_body([], [
+            0x41u8, 0x00u8, // dst
+            0x41u8, 0x00u8, // src
+            0x41u8, 0x01u8, // len
+            0xFCu8, 0x08u8, 0x00u8, 0x00u8, // memory.init 0 0
+            0x0Bu8,
+        ]),
+    ])
+    wb_no_dc.raw_section(11u8, data1.view_of())
+    expect_validate_err(wb_no_dc.finish().view_of(), .DataCountMismatch)
+
+    // Same module WITH DataCount(1) succeeds!
+    let wb_ok_dc: WasmBuilder = WasmBuilder.new()
+    wb_ok_dc.type_section([FuncType.new([], [])])
+    wb_ok_dc.function_section([0u32])
+    wb_ok_dc.memory_section([MemoryType { limits: Limits { min: 1u64, max: .None } }])
+    wb_ok_dc.data_count_section(1u32)
+    wb_ok_dc.code_section_raw([
+        encode_func_body([], [
+            0x41u8, 0x00u8,
+            0x41u8, 0x00u8,
+            0x41u8, 0x01u8,
+            0xFCu8, 0x08u8, 0x00u8, 0x00u8, // memory.init 0 0
+            0xFCu8, 0x09u8, 0x00u8, // data.drop 0
+            0x0Bu8,
+        ]),
+    ])
+    wb_ok_dc.raw_section(11u8, data1.view_of())
+    let _ = validate(wb_ok_dc.finish().view_of())?
+
+    // Untyped `select` on `funcref` is invalid; typed `select (result funcref)` is valid!
+    let bad_sel: Vec<u8> = [0xD0u8, 0x70u8, 0xD0u8, 0x70u8, 0x41u8, 0x01u8, 0x1Bu8, 0x1Au8, 0x0Bu8]
+    expect_validate_err(build_single_func_module([], [], [], bad_sel.view_of(), false).view_of(), .TypeMismatch)
+    let ok_tsel: Vec<u8> = [0xD0u8, 0x70u8, 0xD0u8, 0x70u8, 0x41u8, 0x01u8, 0x1Cu8, 0x01u8, 0x70u8, 0x1Au8, 0x0Bu8]
+    let _ = validate(build_single_func_module([], [], [], ok_tsel.view_of(), false).view_of())?
+
+    // Undeclared `ref.func 0` fails with UndeclaredFunctionReference
+    let undecl: Vec<u8> = [0xD2u8, 0x00u8, 0x1Au8, 0x0Bu8]
+    expect_validate_err(build_single_func_module([], [], [], undecl.view_of(), false).view_of(), .UndeclaredFunctionReference)
+
+    // Exporting func 0 declares it, making `ref.func 0` valid!
+    let wb_rf: WasmBuilder = WasmBuilder.new()
+    wb_rf.type_section([FuncType.new([], [])])
+    wb_rf.function_section([0u32])
+    wb_rf.export_section([Export { name: "f", kind: .Func, index: 0u32 }])
+    wb_rf.code_section_raw([encode_func_body([], undecl.view_of())])
+    let _ = validate(wb_rf.finish().view_of())?
+
+    // Start function with non-empty signature fails with InvalidStartFunction
+    let wb_start: WasmBuilder = WasmBuilder.new()
+    wb_start.type_section([FuncType.new([], [.I32])])
+    wb_start.function_section([0u32])
+    wb_start.start_section(0u32)
+    wb_start.code_section_raw([encode_func_body([], [0x41u8, 0x00u8, 0x0Bu8])])
+    expect_validate_err(wb_start.finish().view_of(), .InvalidStartFunction)
+
+    // Duplicate export name fails with DuplicateExport
+    let wb_dup: WasmBuilder = WasmBuilder.new()
+    wb_dup.type_section([FuncType.new([], [])])
+    wb_dup.function_section([0u32])
+    wb_dup.export_section([
+        Export { name: "same", kind: .Func, index: 0u32 },
+        Export { name: "same", kind: .Func, index: 0u32 },
+    ])
+    wb_dup.code_section_raw([encode_func_body([], [0x0Bu8])])
+    expect_validate_err(wb_dup.finish().view_of(), .DuplicateExport)
+
+    // Function count != Code count fails with FunctionCodeCountMismatch
+    let wb_fc: WasmBuilder = WasmBuilder.new()
+    wb_fc.type_section([FuncType.new([], [])])
+    wb_fc.function_section([0u32, 0u32])
+    wb_fc.code_section_raw([encode_func_body([], [0x0Bu8])])
+    expect_validate_err(wb_fc.finish().view_of(), .FunctionCodeCountMismatch)
+}
+
+test "Validator checks SIMD128 typing, lane bounds, memory limits, and anti-DoS WasmLimits" {
+    // Valid SIMD128 computation: splat, add, bitselect, shuffle, extract_lane -> i32
+    let simd_ok: Vec<u8> = []
+    simd_ok.push(0x41u8); simd_ok.push(0x05u8) // i32.const 5
+    simd_ok.push(0xFDu8); push_leb_u32(mut simd_ok, 0x11u32) // i32x4.splat
+    simd_ok.push(0xFDu8); push_leb_u32(mut simd_ok, 0x0Cu32) // v128.const
+    for i in 0..16u8 { simd_ok.push(i) }
+    simd_ok.push(0xFDu8); push_leb_u32(mut simd_ok, 0xAEu32) // i32x4.add
+    simd_ok.push(0xFDu8); push_leb_u32(mut simd_ok, 0x1Bu32); simd_ok.push(3u8) // i32x4.extract_lane 3
+    simd_ok.push(0x0Bu8)
+    let _ = validate(build_single_func_module([], [.I32], [], simd_ok.view_of(), false).view_of())?
+
+    // Out-of-bounds SIMD lane: i32x4.extract_lane 4 (max is 4 -> valid 0..3)
+    let simd_bad_lane: Vec<u8> = []
+    simd_ok.push(0x00u8)
+    simd_bad_lane.push(0x41u8); simd_bad_lane.push(0x01u8)
+    simd_bad_lane.push(0xFDu8); push_leb_u32(mut simd_bad_lane, 0x11u32) // i32x4.splat
+    simd_bad_lane.push(0xFDu8); push_leb_u32(mut simd_bad_lane, 0x1Bu32); simd_bad_lane.push(4u8) // lane 4 invalid!
+    simd_bad_lane.push(0x0Bu8)
+    expect_validate_err(build_single_func_module([], [.I32], [], simd_bad_lane.view_of(), false).view_of(), .IndexOutOfBounds)
+
+    // Out-of-bounds i8x16.shuffle lane (32 >= 32)
+    let simd_bad_shuf: Vec<u8> = []
+    simd_bad_shuf.push(0x41u8); simd_bad_shuf.push(0x00u8)
+    simd_bad_shuf.push(0xFDu8); push_leb_u32(mut simd_bad_shuf, 0x0Fu32) // i8x16.splat
+    simd_bad_shuf.push(0x41u8); simd_bad_shuf.push(0x01u8)
+    simd_bad_shuf.push(0xFDu8); push_leb_u32(mut simd_bad_shuf, 0x0Fu32) // i8x16.splat
+    simd_bad_shuf.push(0xFDu8); push_leb_u32(mut simd_bad_shuf, 0x0Du32) // i8x16.shuffle
+    for i in 0..15u8 { simd_bad_shuf.push(i) }
+    simd_bad_shuf.push(32u8) // invalid lane!
+    simd_bad_shuf.push(0x1Au8)
+    simd_bad_shuf.push(0x0Bu8)
+    expect_validate_err(build_single_func_module([], [], [], simd_bad_shuf.view_of(), false).view_of(), .IndexOutOfBounds)
+
+    // Invalid memory limits: min > max
+    let wb_lim: WasmBuilder = WasmBuilder.new()
+    wb_lim.memory_section([MemoryType { limits: Limits { min: 10u64, max: .Some(5u64) } }])
+    expect_validate_err(wb_lim.finish().view_of(), .InvalidLimits)
+
+    // Invalid memory32 pages > 65536
+    let wb_big_mem: WasmBuilder = WasmBuilder.new()
+    wb_big_mem.memory_section([MemoryType { limits: Limits { min: 65_537u64, max: .None } }])
+    expect_validate_err(wb_big_mem.finish().view_of(), .InvalidLimits)
+
+    // Strict MVP validator rejects SIMD128
+    let mvp_val: Validator = Validator.with_features(WasmFeatures.mvp())
+    let simd_only: Vec<u8> = []
+    simd_only.push(0x41u8); simd_only.push(0x05u8)
+    simd_only.push(0xFDu8); push_leb_u32(mut simd_only, 0x11u32)
+    simd_only.push(0x1Au8)
+    simd_only.push(0x0Bu8)
+    let m_simd: Vec<u8> = build_single_func_module([], [], [], simd_only.view_of(), false)
+    let mvp_err: Option<WasmErrorKind> = try {
+        let _ = mvp_val.validate(m_simd.view_of())?
+        .None
+    } catch {
+        WasmError { kind, .. } => .Some(kind),
+    }
+    assert mvp_err == .Some(.FeatureDisabled)
+
+    // Anti-DoS WasmLimits: reject control nesting > max_control_depth
+    let tight: WasmLimits = WasmLimits { max_control_depth: 3u32 }
+    let deep_code: Vec<u8> = [
+        0x02u8, 0x40u8,
+        0x02u8, 0x40u8,
+        0x02u8, 0x40u8,
+        0x0Bu8, 0x0Bu8, 0x0Bu8, 0x0Bu8,
+    ]
+    let m_deep: Vec<u8> = build_single_func_module([], [], [], deep_code.view_of(), false)
+    let v_tight: Validator = Validator.with_limits(tight)
+    let lim_err: Option<WasmErrorKind> = try {
+        let _ = v_tight.validate(m_deep.view_of())?
+        .None
+    } catch {
+        WasmError { kind, .. } => .Some(kind),
+    }
+    assert lim_err == .Some(.LimitExceeded)
+}
+
+test "Validator covers call_indirect, bulk table/memory ops, full ALU/conversions, SIMD lanes, and memory64/multi-memory" {
+    // Module with 2 tables (funcref + externref), 1 memory, 1 passive elem, testing
+    // call_indirect, table.get/set/grow/size/fill/init/copy/elem.drop, memory.size/grow/copy/fill,
+    // full ALU/conversions/sign-ext/saturating-trunc, and SIMD128 bitselect/swizzle/shifts/lanes.
+    let wb: WasmBuilder = WasmBuilder.new()
+    wb.type_section([
+        FuncType.new([.I32], [.I32]),
+        FuncType.new([], []),
+    ])
+    wb.function_section([0u32, 1u32])
+    wb.table_section([
+        TableType { element_type: .FuncRef, limits: Limits { min: 2u64, max: .Some(10u64) } },
+        TableType { element_type: .FuncRef, limits: Limits { min: 2u64, max: .Some(10u64) } },
+        TableType { element_type: .ExternRef, limits: Limits { min: 1u64, max: .None } },
+    ])
+    wb.memory_section([MemoryType { limits: Limits { min: 1u64, max: .Some(8u64) } }])
+
+    // Passive funcref element segment 0 declaring func 0
+    let elem: Vec<u8> = [0x01u8, 0x01u8, 0x00u8, 0x01u8, 0x00u8]
+    wb.raw_section(9u8, elem.view_of())
+
+    // func 0: exercises ALU, comparisons, conversions, sign-ext, sat-trunc, and SIMD128 ops
+    let f0: Vec<u8> = []
+    f0.push(0x20u8)
+    f0.push(0x00u8) // local.get 0 (i32)
+    f0.push(0xC0u8) // i32.extend8_s
+    f0.push(0xC1u8) // i32.extend16_s
+    f0.push(0x67u8) // i32.clz
+    f0.push(0xB2u8) // f32.convert_i32_s
+    f0.push(0x91u8) // f32.sqrt
+    f0.push(0xBBu8) // f64.promote_f32
+    f0.push(0xFCu8)
+    f0.push(0x02u8) // i32.trunc_sat_f64_s
+    // SIMD: splat, swizzle, shl, bitselect, load32_lane, store32_lane, any_true
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0x11u32) // i32x4.splat -> v128
+    f0.push(0x41u8)
+    f0.push(0x02u8) // shift amount i32
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0xABu32) // i32x4.shl -> v128
+    f0.push(0x20u8)
+    f0.push(0x00u8) // i32
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0x11u32) // v128
+    f0.push(0x20u8)
+    f0.push(0x00u8) // i32
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0x11u32) // v128
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0x52u32) // v128.bitselect -> v128
+    // v128.load32_lane(addr=0, v128, align=2, offset=0, lane=1)
+    f0.push(0x41u8)
+    f0.push(0x00u8)
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0x0Cu32) // v128.const
+    for i in 0..16u8 { f0.push(i) }
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0x56u32) // v128.load32_lane
+    f0.push(0x02u8)
+    f0.push(0x00u8)
+    f0.push(0x01u8)
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0x0Eu32) // i8x16.swizzle -> v128
+    f0.push(0xFDu8)
+    push_leb_u32(mut f0, 0x53u32) // v128.any_true -> i32
+    f0.push(0x0Bu8)
+
+    // func 1: exercises call_indirect, bulk table & bulk memory ops
+    let f1: Vec<u8> = []
+    // call_indirect type 0 on table 0: arg=i32, elem_idx=i32 -> i32
+    f1.push(0x41u8)
+    f1.push(0x07u8)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x11u8)
+    f1.push(0x00u8)
+    f1.push(0x00u8)
+    f1.push(0x1Au8) // drop
+    // table.get 0 / ref.is_null / drop
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x25u8)
+    f1.push(0x00u8)
+    f1.push(0xD1u8)
+    f1.push(0x1Au8)
+    // table.set 0(0, ref.func 0)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0xD2u8)
+    f1.push(0x00u8)
+    f1.push(0x26u8)
+    f1.push(0x00u8)
+    // table.init 0 0, elem.drop 0, table.copy 1 0, table.grow 0, table.size 0, table.fill 0
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x01u8)
+    f1.push(0xFCu8)
+    f1.push(0x0Cu8)
+    f1.push(0x00u8)
+    f1.push(0x00u8)
+    f1.push(0xFCu8)
+    f1.push(0x0Du8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x01u8)
+    f1.push(0xFCu8)
+    f1.push(0x0Eu8)
+    f1.push(0x01u8)
+    f1.push(0x00u8)
+    f1.push(0xD0u8)
+    f1.push(0x70u8)
+    f1.push(0x41u8)
+    f1.push(0x01u8)
+    f1.push(0xFCu8)
+    f1.push(0x0Fu8)
+    f1.push(0x00u8)
+    f1.push(0x1Au8)
+    f1.push(0xFCu8)
+    f1.push(0x10u8)
+    f1.push(0x00u8)
+    f1.push(0x1Au8)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0xD0u8)
+    f1.push(0x70u8)
+    f1.push(0x41u8)
+    f1.push(0x01u8)
+    f1.push(0xFCu8)
+    f1.push(0x11u8)
+    f1.push(0x00u8)
+    // memory.size 0, memory.grow 0, memory.copy 0 0, memory.fill 0
+    f1.push(0x3Fu8)
+    f1.push(0x00u8)
+    f1.push(0x40u8)
+    f1.push(0x00u8)
+    f1.push(0x1Au8)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x04u8)
+    f1.push(0xFCu8)
+    f1.push(0x0Au8)
+    f1.push(0x00u8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0xFFu8)
+    f1.push(0x00u8)
+    f1.push(0x41u8)
+    f1.push(0x04u8)
+    f1.push(0xFCu8)
+    f1.push(0x0Bu8)
+    f1.push(0x00u8)
+    f1.push(0x0Bu8)
+
+    wb.code_section_raw([
+        encode_func_body([], f0.view_of()),
+        encode_func_body([], f1.view_of()),
+    ])
+    let _ = validate(wb.finish().view_of())?
+
+    // Negative: call_indirect on an externref table (table 0 is externref) -> TypeMismatch
+    let wb_bad_ci: WasmBuilder = WasmBuilder.new()
+    wb_bad_ci.type_section([FuncType.new([], [])])
+    wb_bad_ci.function_section([0u32])
+    wb_bad_ci.table_section([TableType { element_type: .ExternRef, limits: Limits { min: 1u64, max: .None } }])
+    wb_bad_ci.code_section_raw([encode_func_body([], [0x41u8, 0x00u8, 0x11u8, 0x00u8, 0x00u8, 0x0Bu8])])
+    expect_validate_err(wb_bad_ci.finish().view_of(), .TypeMismatch)
+
+    // Negative: table.copy between funcref table 0 and externref table 1 -> TypeMismatch
+    let wb_bad_tc: WasmBuilder = WasmBuilder.new()
+    wb_bad_tc.type_section([FuncType.new([], [])])
+    wb_bad_tc.function_section([0u32])
+    wb_bad_tc.table_section([
+        TableType { element_type: .FuncRef, limits: Limits { min: 1u64, max: .None } },
+        TableType { element_type: .ExternRef, limits: Limits { min: 1u64, max: .None } },
+    ])
+    wb_bad_tc.code_section_raw([
+        encode_func_body([], [
+            0x41u8, 0x00u8, 0x41u8, 0x00u8, 0x41u8, 0x01u8,
+            0xFCu8, 0x0Eu8, 0x00u8, 0x01u8, 0x0Bu8,
+        ]),
+    ])
+    expect_validate_err(wb_bad_tc.finish().view_of(), .TypeMismatch)
+
+    // Memory64 + multi-memory + shared memory with WasmFeatures.all()
+    let wb_m64: WasmBuilder = WasmBuilder.new()
+    wb_m64.type_section([FuncType.new([.I64], [.I32])])
+    wb_m64.function_section([0u32])
+    wb_m64.memory_section([
+        MemoryType { limits: Limits { min: 1u64, max: .Some(4u64), shared: false, memory64: true } },
+        MemoryType { limits: Limits { min: 1u64, max: .Some(2u64), shared: true, memory64: true } },
+    ])
+    // Load i32 from memory 1 (memarg flags bit 6 = 0x40 | align=2 = 0x42, mem=1, offset=16u64)
+    let m64_code: Vec<u8> = [0x20u8, 0x00u8, 0x28u8, 0x42u8, 0x01u8, 0x10u8, 0x0Bu8]
+    wb_m64.code_section_raw([encode_func_body([], m64_code.view_of())])
+    let m64_bytes: Vec<u8> = wb_m64.finish()
+    let v_all: Validator = Validator.with_features(WasmFeatures.all())
+    let _ = v_all.validate(m64_bytes.view_of())?
+
+    // Same memory64 module is rejected by default WASM 2.0 Validator (FeatureDisabled)
+    expect_validate_err(m64_bytes.view_of(), .FeatureDisabled)
+}

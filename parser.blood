@@ -1,0 +1,787 @@
+/// Streaming WebAssembly 2.0 binary section parser (`Parser`, `Payload`), full module loader
+/// (`parse_module`, `parse_module_with_limits`), and custom section decoders (`parse_name_section`,
+/// `parse_producers_section`).
+namespace wasmparser
+
+/// One decoded section or framing event yielded by the streaming `Parser`.
+@derive(Eq, Show)
+pub enum Payload {
+    /// Module binary header (`\0asm` + version `u32`).
+    Version {
+        version: u32,
+        range: ByteRange,
+    },
+    /// Section 0: Custom section (may appear anywhere in the module).
+    CustomSection(CustomSection),
+    /// Section 1: Function signatures (`FuncType`).
+    TypeSection(Vec<FuncType>),
+    /// Section 2: Module imports.
+    ImportSection(Vec<Import>),
+    /// Section 3: Type indices for module-defined functions.
+    FunctionSection(Vec<u32>),
+    /// Section 4: Table definitions.
+    TableSection(Vec<TableType>),
+    /// Section 5: Linear memory definitions.
+    MemorySection(Vec<MemoryType>),
+    /// Section 6: Global variable definitions.
+    GlobalSection(Vec<GlobalDef>),
+    /// Section 7: Module exports.
+    ExportSection(Vec<Export>),
+    /// Section 8: Optional start function index.
+    StartSection {
+        func: u32,
+        range: ByteRange,
+    },
+    /// Section 9: Table element segments.
+    ElementSection(Vec<ElementSegment>),
+    /// Section 12: Declared count of data segments (precedes Code in WASM 2.0).
+    DataCountSection {
+        count: u32,
+        range: ByteRange,
+    },
+    /// Section 10: Function bodies (locals + decoded operators).
+    CodeSection(Vec<FunctionBody>),
+    /// Section 11: Linear memory data segments.
+    DataSection(Vec<DataSegment>),
+    /// End of module binary at the final byte offset.
+    End(u64),
+}
+
+/// Incremental streaming parser over a WebAssembly binary `[u8]` slice.
+/// Enforces magic/version header, canonical section order (`1..9, 12, 10, 11`, with `0` Custom
+/// allowed anywhere), no duplicate known sections, exact section byte boundaries, and anti-DoS
+/// `WasmLimits`.
+pub struct Parser {
+    priv reader: BinaryReader,
+    priv limits: WasmLimits,
+    priv header_read: bool,
+    priv done: bool,
+    priv last_order_rank: u8,
+    priv custom_count: u32,
+    priv memory_count: u32,
+    priv saw_memory64: bool,
+}
+
+/// Create a streaming `Parser` over `bytes` with default `WasmLimits`.
+pub fn Parser.new(bytes: [u8]) -> Parser {
+    Parser.with_limits(bytes, WasmLimits.default_limits())
+}
+
+/// Create a streaming `Parser` over `bytes` with custom anti-DoS `WasmLimits`.
+pub fn Parser.with_limits(bytes: [u8], limits: WasmLimits) -> Parser {
+    Parser {
+        reader: BinaryReader.from_bytes(bytes),
+        limits: limits.clone(),
+        header_read: false,
+        done: false,
+        last_order_rank: 0u8,
+        custom_count: 0u32,
+        memory_count: 0u32,
+        saw_memory64: false,
+    }
+}
+
+/// Current byte offset in the WebAssembly binary stream.
+pub fn Parser.offset(p: Parser) -> u64 {
+    p.reader.original_position()
+}
+
+/// Whether the parser has already emitted `Payload.End`.
+pub fn Parser.is_done(p: Parser) -> bool {
+    p.done
+}
+
+priv fn read_limits(mut r: BinaryReader, is_memory: bool) -> Limits fails { WasmError } {
+    let off: u64 = r.original_position()
+    let flags: u8 = r.read_u8()?
+    if (flags & 0xF8u8) != 0u8 {
+        fail WasmError.new(.InvalidEncoding, off, "invalid limits flags byte")
+    }
+    let has_max: bool = (flags & 0x01u8) != 0u8
+    let shared: bool = (flags & 0x02u8) != 0u8
+    let memory64: bool = (flags & 0x04u8) != 0u8
+    if !is_memory && shared {
+        fail WasmError.new(.InvalidEncoding, off, "shared flag is not valid on table limits")
+    }
+    let min: u64 = if memory64 {
+        r.read_var_u64()?
+    } else {
+        r.read_var_u32()?.to_u64()
+    }
+    let max: Option<u64> = if has_max {
+        let m: u64 = if memory64 {
+            r.read_var_u64()?
+        } else {
+            r.read_var_u32()?.to_u64()
+        }
+        .Some(m)
+    } else {
+        .None
+    }
+    Limits { min, max, shared, memory64 }
+}
+
+priv fn read_table_type(mut r: BinaryReader) -> TableType fails { WasmError } {
+    let element_type: RefType = r.read_ref_type()?
+    let limits: Limits = read_limits(mut r, false)?
+    TableType { element_type, limits }
+}
+
+priv fn read_memory_type(mut r: BinaryReader) -> MemoryType fails { WasmError } {
+    let limits: Limits = read_limits(mut r, true)?
+    MemoryType { limits }
+}
+
+priv fn read_global_type(mut r: BinaryReader) -> GlobalType fails { WasmError } {
+    let content_type: ValType = r.read_val_type()?
+    let mut_off: u64 = r.original_position()
+    let mut_byte: u8 = r.read_u8()?
+    let mutable: bool = match mut_byte {
+        0x00u8 => false,
+        0x01u8 => true,
+        _ => fail WasmError.new(.InvalidEncoding, mut_off, "invalid global mutability byte (expected 0x00 or 0x01)"),
+    }
+    GlobalType { content_type, mutable }
+}
+
+priv fn ensure_section_eof(r: BinaryReader, section_name: str) fails { WasmError } {
+    if !r.eof() {
+        fail WasmError.new(.SectionSizeMismatch, r.original_position(), "trailing bytes in $section_name section")
+    }
+}
+
+priv fn parse_type_section(mut r: BinaryReader, limits: WasmLimits) -> Vec<FuncType> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_types {
+        fail WasmError.new(.LimitExceeded, cnt_off, "type section count exceeds limit")
+    }
+    let out: Vec<FuncType> = Vec.with_capacity<FuncType>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let tag_off: u64 = r.original_position()
+        let tag: u8 = r.read_u8()?
+        if tag != 0x60u8 {
+            fail WasmError.new(.InvalidEncoding, tag_off, "expected func type tag 0x60")
+        }
+        let p_off: u64 = r.original_position()
+        let p_cnt: u32 = r.read_var_u32()?
+        if p_cnt > limits.max_function_params {
+            fail WasmError.new(.LimitExceeded, p_off, "function parameter count exceeds limit")
+        }
+        let params: Vec<ValType> = Vec.with_capacity<ValType>(p_cnt.to_u64())
+        for _ in 0..p_cnt.to_u64() {
+            params.push(r.read_val_type()?)
+        }
+        let r_off: u64 = r.original_position()
+        let r_cnt: u32 = r.read_var_u32()?
+        if r_cnt > limits.max_function_results {
+            fail WasmError.new(.LimitExceeded, r_off, "function result count exceeds limit")
+        }
+        let results: Vec<ValType> = Vec.with_capacity<ValType>(r_cnt.to_u64())
+        for _ in 0..r_cnt.to_u64() {
+            results.push(r.read_val_type()?)
+        }
+        out.push(FuncType { params, results })
+    }
+    ensure_section_eof(r, "type")?
+    out
+}
+
+priv fn parse_import_section(mut r: BinaryReader, limits: WasmLimits) -> Vec<Import> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_imports {
+        fail WasmError.new(.LimitExceeded, cnt_off, "import section count exceeds limit")
+    }
+    let out: Vec<Import> = Vec.with_capacity<Import>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let module_name: str = r.read_str_limited(limits.max_string_size)?
+        let field_name: str = r.read_str_limited(limits.max_string_size)?
+        let kind_off: u64 = r.original_position()
+        let kind_byte: u8 = r.read_u8()?
+        let kind: ImportKind = match kind_byte {
+            0x00u8 => .Func(r.read_var_u32()?),
+            0x01u8 => .Table(read_table_type(mut r)?),
+            0x02u8 => .Memory(read_memory_type(mut r)?),
+            0x03u8 => .Global(read_global_type(mut r)?),
+            _ => fail WasmError.new(.InvalidEncoding, kind_off, "invalid import descriptor kind"),
+        }
+        out.push(Import { module: module_name, name: field_name, kind })
+    }
+    ensure_section_eof(r, "import")?
+    out
+}
+
+priv fn parse_function_section(mut r: BinaryReader, limits: WasmLimits) -> Vec<u32> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_functions {
+        fail WasmError.new(.LimitExceeded, cnt_off, "function section count exceeds limit")
+    }
+    let out: Vec<u32> = Vec.with_capacity<u32>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        out.push(r.read_var_u32()?)
+    }
+    ensure_section_eof(r, "function")?
+    out
+}
+
+priv fn parse_table_section(mut r: BinaryReader, limits: WasmLimits) -> Vec<TableType> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_tables {
+        fail WasmError.new(.LimitExceeded, cnt_off, "table section count exceeds limit")
+    }
+    let out: Vec<TableType> = Vec.with_capacity<TableType>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        out.push(read_table_type(mut r)?)
+    }
+    ensure_section_eof(r, "table")?
+    out
+}
+
+priv fn parse_memory_section(mut r: BinaryReader, limits: WasmLimits) -> Vec<MemoryType> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_memories {
+        fail WasmError.new(.LimitExceeded, cnt_off, "memory section count exceeds limit")
+    }
+    let out: Vec<MemoryType> = Vec.with_capacity<MemoryType>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        out.push(read_memory_type(mut r)?)
+    }
+    ensure_section_eof(r, "memory")?
+    out
+}
+
+priv fn parse_global_section(
+    mut r: BinaryReader,
+    limits: WasmLimits,
+    opts: OperatorOptions,
+) -> Vec<GlobalDef> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_globals {
+        fail WasmError.new(.LimitExceeded, cnt_off, "global section count exceeds limit")
+    }
+    let out: Vec<GlobalDef> = Vec.with_capacity<GlobalDef>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let ty: GlobalType = read_global_type(mut r)?
+        let init: ConstExpr = read_expr_operators(mut r, limits, opts)?
+        out.push(GlobalDef { ty, init })
+    }
+    ensure_section_eof(r, "global")?
+    out
+}
+
+priv fn parse_export_section(mut r: BinaryReader, limits: WasmLimits) -> Vec<Export> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_exports {
+        fail WasmError.new(.LimitExceeded, cnt_off, "export section count exceeds limit")
+    }
+    let out: Vec<Export> = Vec.with_capacity<Export>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let name: str = r.read_str_limited(limits.max_string_size)?
+        let k_off: u64 = r.original_position()
+        let k_byte: u8 = r.read_u8()?
+        let .Some(kind) = ExternalKind.from_byte(k_byte) else {
+            fail WasmError.new(.InvalidEncoding, k_off, "invalid export external kind")
+        }
+        let index: u32 = r.read_var_u32()?
+        out.push(Export { name, kind, index })
+    }
+    ensure_section_eof(r, "export")?
+    out
+}
+
+priv fn parse_element_section(
+    mut r: BinaryReader,
+    limits: WasmLimits,
+    opts: OperatorOptions,
+) -> Vec<ElementSegment> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_element_segments {
+        fail WasmError.new(.LimitExceeded, cnt_off, "element section count exceeds limit")
+    }
+    let out: Vec<ElementSegment> = Vec.with_capacity<ElementSegment>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let seg_start: u64 = r.original_position()
+        let flags: u32 = r.read_var_u32()?
+        if flags > 7u32 {
+            fail WasmError.new(.InvalidEncoding, seg_start, "invalid element segment flags (expected 0..7)")
+        }
+        let kind: ElemKind = if (flags & 1u32) != 0u32 {
+            if (flags & 2u32) != 0u32 {
+                .Declared
+            } else {
+                .Passive
+            }
+        } else {
+            let table_index: u32 = if (flags & 2u32) != 0u32 {
+                r.read_var_u32()?
+            } else {
+                0u32
+            }
+            let offset: ConstExpr = read_expr_operators(mut r, limits, opts)?
+            .Active { table_index, offset }
+        }
+
+        let uses_exprs: bool = (flags & 4u32) != 0u32
+        let elem_ref_ty: RefType = if (flags & 3u32) != 0u32 {
+            if uses_exprs {
+                r.read_ref_type()?
+            } else {
+                let ek_off: u64 = r.original_position()
+                let ek: u8 = r.read_u8()?
+                if ek != 0x00u8 {
+                    fail WasmError.new(.InvalidEncoding, ek_off, "invalid elemkind byte (expected 0x00)")
+                }
+                .FuncRef
+            }
+        } else {
+            .FuncRef
+        }
+
+        let ic_off: u64 = r.original_position()
+        let item_count: u32 = r.read_var_u32()?
+        if item_count > limits.max_table_entries {
+            fail WasmError.new(.LimitExceeded, ic_off, "element segment item count exceeds limit")
+        }
+        let items: ElemItems = if uses_exprs {
+            let exprs: Vec<ConstExpr> = Vec.with_capacity<ConstExpr>(item_count.to_u64())
+            for _ in 0..item_count.to_u64() {
+                exprs.push(read_expr_operators(mut r, limits, opts)?)
+            }
+            .Expressions { ty: elem_ref_ty, exprs }
+        } else {
+            let funcs: Vec<u32> = Vec.with_capacity<u32>(item_count.to_u64())
+            for _ in 0..item_count.to_u64() {
+                funcs.push(r.read_var_u32()?)
+            }
+            .Functions(move funcs)
+        }
+        let seg_end: u64 = r.original_position()
+        out.push(ElementSegment { kind, items, range: ByteRange.new(seg_start, seg_end) })
+    }
+    ensure_section_eof(r, "element")?
+    out
+}
+
+priv fn parse_code_section(
+    mut r: BinaryReader,
+    limits: WasmLimits,
+    opts: OperatorOptions,
+) -> Vec<FunctionBody> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_functions {
+        fail WasmError.new(.LimitExceeded, cnt_off, "code section function count exceeds limit")
+    }
+    let out: Vec<FunctionBody> = Vec.with_capacity<FunctionBody>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let size_off: u64 = r.original_position()
+        let body_size: u32 = r.read_var_u32()?
+        if body_size > limits.max_function_size {
+            fail WasmError.new(.LimitExceeded, size_off, "function body size exceeds limit")
+        }
+        let body_r: BinaryReader = r.sub_reader(body_size.to_u64())?
+        let body_range: ByteRange = body_r.range()
+
+        let decl_count: u32 = body_r.read_var_u32()?
+        let locals: Vec<LocalDecl> = Vec.with_capacity<LocalDecl>(decl_count.to_u64())
+        let total_locals: u64 = 0u64
+        for _ in 0..decl_count.to_u64() {
+            let l_off: u64 = body_r.original_position()
+            let n: u32 = body_r.read_var_u32()?
+            total_locals += n.to_u64()
+            if total_locals > limits.max_function_locals.to_u64() {
+                fail WasmError.new(.LimitExceeded, l_off, "function local variable count exceeds limit")
+            }
+            let vt: ValType = body_r.read_val_type()?
+            locals.push(LocalDecl { count: n, ty: vt })
+        }
+
+        let operators: Vec<Operator> = decode_function_operators(body_r, limits, opts)?
+        out.push(FunctionBody { locals, operators, range: body_range, body_size })
+    }
+    ensure_section_eof(r, "code")?
+    out
+}
+
+priv fn parse_data_section(
+    mut r: BinaryReader,
+    limits: WasmLimits,
+    opts: OperatorOptions,
+) -> Vec<DataSegment> fails { WasmError } {
+    let cnt_off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > limits.max_data_segments {
+        fail WasmError.new(.LimitExceeded, cnt_off, "data section count exceeds limit")
+    }
+    let out: Vec<DataSegment> = Vec.with_capacity<DataSegment>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        let seg_start: u64 = r.original_position()
+        let flags: u32 = r.read_var_u32()?
+        let kind: DataKind = match flags {
+            0u32 => {
+                let offset: ConstExpr = read_expr_operators(mut r, limits, opts)?
+                .Active { memory_index: 0u32, offset }
+            }
+            1u32 => .Passive,
+            2u32 => {
+                let memory_index: u32 = r.read_var_u32()?
+                let offset: ConstExpr = read_expr_operators(mut r, limits, opts)?
+                .Active { memory_index, offset }
+            }
+            _ => fail WasmError.new(.InvalidEncoding, seg_start, "invalid data segment flags (expected 0, 1, or 2)"),
+        }
+        let data_len: u32 = r.read_var_u32()?
+        let raw_slice: [u8] = r.read_bytes(data_len.to_u64())?
+        let data: Vec<u8> = slice_to_vec(raw_slice)
+        let seg_end: u64 = r.original_position()
+        out.push(DataSegment { kind, data, range: ByteRange.new(seg_start, seg_end) })
+    }
+    ensure_section_eof(r, "data")?
+    out
+}
+
+/// Read the next `Payload` from the streaming `Parser`.
+/// Yields `Payload.Version` first, then each section payload in stream order, then `Payload.End`,
+/// and `.None` thereafter.
+pub fn Parser.next(mut p: Parser) -> Option<Payload> fails { WasmError } {
+    if p.done {
+        return .None
+    }
+    if !p.header_read {
+        let start_off: u64 = p.reader.original_position()
+        let magic: [u8] = p.reader.read_bytes(4u64) catch {
+            WasmError { .. } => fail WasmError.new(.InvalidMagic, start_off, "truncated WebAssembly magic header"),
+        }
+        if magic[0u64] != WASM_MAGIC_0
+            || magic[1u64] != WASM_MAGIC_1
+            || magic[2u64] != WASM_MAGIC_2
+            || magic[3u64] != WASM_MAGIC_3
+        {
+            fail WasmError.new(.InvalidMagic, start_off, "bad magic number (expected \\0asm)")
+        }
+        let ver_off: u64 = p.reader.original_position()
+        let version: u32 = p.reader.read_u32_le()?
+        if version != WASM_VERSION_1 {
+            fail WasmError.new(.UnsupportedVersion, ver_off, "unsupported WebAssembly binary version")
+        }
+        p.header_read = true
+        return .Some(.Version { version, range: ByteRange.new(start_off, p.reader.original_position()) })
+    }
+
+    if p.reader.eof() {
+        p.done = true
+        return .Some(.End(p.reader.original_position()))
+    }
+
+    let sec_start: u64 = p.reader.original_position()
+    let id_byte: u8 = p.reader.read_u8()?
+    let .Some(sec_id) = SectionId.from_byte(id_byte) else {
+        fail WasmError.new(.InvalidSectionOrder, sec_start, "invalid WebAssembly section id")
+    }
+    let sec_size: u32 = p.reader.read_var_u32()?
+    let sec_reader: BinaryReader = p.reader.sub_reader(sec_size.to_u64())?
+    let sec_range: ByteRange = ByteRange.new(sec_start, p.reader.original_position())
+
+    if sec_id == .Custom {
+        p.custom_count += 1u32
+        if p.custom_count > p.limits.max_custom_sections {
+            fail WasmError.new(.LimitExceeded, sec_start, "custom section count exceeds limit")
+        }
+        let name: str = sec_reader.read_str_limited(p.limits.max_string_size)?
+        let data: Vec<u8> = slice_to_vec(sec_reader.remaining_bytes())
+        return .Some(.CustomSection(CustomSection { name, data, range: sec_range }))
+    }
+
+    let rank: u8 = sec_id.order_rank()
+    if rank <= p.last_order_rank {
+        fail WasmError.new(.InvalidSectionOrder, sec_start, "section out of canonical order or duplicated")
+    }
+    p.last_order_rank = rank
+
+    let op_opts: OperatorOptions = OperatorOptions {
+        memory64: p.saw_memory64,
+        multi_memory: p.memory_count > 1u32,
+    }
+
+    match sec_id {
+        .Type => .Some(.TypeSection(parse_type_section(mut sec_reader, p.limits)?)),
+        .Import => {
+            let imports: Vec<Import> = parse_import_section(mut sec_reader, p.limits)?
+            for imp in imports {
+                if imp.kind is .Memory(mt) {
+                    p.memory_count += 1u32
+                    if mt.limits.memory64 {
+                        p.saw_memory64 = true
+                    }
+                }
+            }
+            .Some(.ImportSection(move imports))
+        }
+        .Function => .Some(.FunctionSection(parse_function_section(mut sec_reader, p.limits)?)),
+        .Table => .Some(.TableSection(parse_table_section(mut sec_reader, p.limits)?)),
+        .Memory => {
+            let mems: Vec<MemoryType> = parse_memory_section(mut sec_reader, p.limits)?
+            for m in mems {
+                p.memory_count += 1u32
+                if m.limits.memory64 {
+                    p.saw_memory64 = true
+                }
+            }
+            .Some(.MemorySection(move mems))
+        }
+        .Global => .Some(.GlobalSection(parse_global_section(mut sec_reader, p.limits, op_opts)?)),
+        .Export => .Some(.ExportSection(parse_export_section(mut sec_reader, p.limits)?)),
+        .Start => {
+            let func: u32 = sec_reader.read_var_u32()?
+            ensure_section_eof(sec_reader, "start")?
+            .Some(.StartSection { func, range: sec_range })
+        }
+        .Element => .Some(.ElementSection(parse_element_section(mut sec_reader, p.limits, op_opts)?)),
+        .DataCount => {
+            let count: u32 = sec_reader.read_var_u32()?
+            if count > p.limits.max_data_segments {
+                fail WasmError.new(.LimitExceeded, sec_start, "data count section exceeds data segment limit")
+            }
+            ensure_section_eof(sec_reader, "data count")?
+            .Some(.DataCountSection { count, range: sec_range })
+        }
+        .Code => .Some(.CodeSection(parse_code_section(mut sec_reader, p.limits, op_opts)?)),
+        .Data => .Some(.DataSection(parse_data_section(mut sec_reader, p.limits, op_opts)?)),
+        .Custom => .None,
+    }
+}
+
+/// Collect all streaming payloads from a WebAssembly binary into a `Vec<Payload>`.
+pub fn Parser.parse_all(bytes: [u8]) -> Vec<Payload> fails { WasmError } {
+    let p: Parser = Parser.new(bytes)
+    let out: Vec<Payload> = []
+    while true {
+        let .Some(payload) = p.next()? else { break }
+        out.push(move payload)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Custom Section Decoders: `name` and `producers`
+// ---------------------------------------------------------------------------
+
+priv fn read_name_map(mut r: BinaryReader) -> Vec<NameEntry> fails { WasmError } {
+    let count: u32 = r.read_var_u32()?
+    let out: Vec<NameEntry> = Vec.with_capacity<NameEntry>(count.to_u64())
+    let has_prev: bool = false
+    let prev_idx: u32 = 0u32
+    for _ in 0..count.to_u64() {
+        let off: u64 = r.original_position()
+        let index: u32 = r.read_var_u32()?
+        if has_prev && index <= prev_idx {
+            fail WasmError.new(.InvalidCustomSection, off, "name map indices must be strictly ascending")
+        }
+        has_prev = true
+        prev_idx = index
+        let name: str = r.read_unlimited_str()?
+        out.push(NameEntry { index, name })
+    }
+    ensure_section_eof(r, "name map")?
+    out
+}
+
+priv fn read_indirect_name_map(mut r: BinaryReader) -> Vec<IndirectNameEntry> fails { WasmError } {
+    let count: u32 = r.read_var_u32()?
+    let out: Vec<IndirectNameEntry> = Vec.with_capacity<IndirectNameEntry>(count.to_u64())
+    let has_prev: bool = false
+    let prev_idx: u32 = 0u32
+    for _ in 0..count.to_u64() {
+        let off: u64 = r.original_position()
+        let index: u32 = r.read_var_u32()?
+        if has_prev && index <= prev_idx {
+            fail WasmError.new(.InvalidCustomSection, off, "indirect name map indices must be strictly ascending")
+        }
+        has_prev = true
+        prev_idx = index
+        let inner_count: u32 = r.read_var_u32()?
+        let inner: Vec<NameEntry> = Vec.with_capacity<NameEntry>(inner_count.to_u64())
+        let inner_has_prev: bool = false
+        let inner_prev: u32 = 0u32
+        for _ in 0..inner_count.to_u64() {
+            let ioff: u64 = r.original_position()
+            let sub_idx: u32 = r.read_var_u32()?
+            if inner_has_prev && sub_idx <= inner_prev {
+                fail WasmError.new(.InvalidCustomSection, ioff, "local name map indices must be strictly ascending")
+            }
+            inner_has_prev = true
+            inner_prev = sub_idx
+            let name: str = r.read_unlimited_str()?
+            inner.push(NameEntry { index: sub_idx, name })
+        }
+        out.push(IndirectNameEntry { index, names: inner })
+    }
+    ensure_section_eof(r, "indirect name map")?
+    out
+}
+
+/// Decode the payload of a WebAssembly `"name"` custom section (subsections 0..=9).
+/// Rejects out-of-order or duplicate subsection IDs, non-ascending index maps,
+/// malformed UTF-8, and trailing subsection bytes.
+pub fn parse_name_section(bytes: [u8]) -> NameSection fails { WasmError } {
+    let r: BinaryReader = BinaryReader.from_bytes(bytes)
+    let out: NameSection = NameSection.empty()
+    let has_prev_id: bool = false
+    let prev_id: u8 = 0u8
+
+    while !r.eof() {
+        let sub_off: u64 = r.original_position()
+        let sub_id: u8 = r.read_u8()?
+        if has_prev_id && sub_id <= prev_id {
+            fail WasmError.new(.InvalidCustomSection, sub_off, "name subsection out of order or duplicated")
+        }
+        has_prev_id = true
+        prev_id = sub_id
+
+        let sub_size: u32 = r.read_var_u32()?
+        let sub_r: BinaryReader = r.sub_reader(sub_size.to_u64())?
+
+        match sub_id {
+            0u8 => {
+                let mname: str = sub_r.read_unlimited_str()?
+                ensure_section_eof(sub_r, "module name subsection")?
+                out.module_name = .Some(mname)
+            }
+            1u8 => out.function_names = read_name_map(mut sub_r)?,
+            2u8 => out.local_names = read_indirect_name_map(mut sub_r)?,
+            3u8 => out.label_names = read_indirect_name_map(mut sub_r)?,
+            4u8 => out.type_names = read_name_map(mut sub_r)?,
+            5u8 => out.table_names = read_name_map(mut sub_r)?,
+            6u8 => out.memory_names = read_name_map(mut sub_r)?,
+            7u8 => out.global_names = read_name_map(mut sub_r)?,
+            8u8 => out.element_names = read_name_map(mut sub_r)?,
+            9u8 => out.data_names = read_name_map(mut sub_r)?,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Decode the payload of a WebAssembly `"producers"` custom section.
+pub fn parse_producers_section(bytes: [u8]) -> ProducersSection fails { WasmError } {
+    let r: BinaryReader = BinaryReader.from_bytes(bytes)
+    let field_count: u32 = r.read_var_u32()?
+    let fields: Vec<ProducersField> = Vec.with_capacity<ProducersField>(field_count.to_u64())
+    for _ in 0..field_count.to_u64() {
+        let name_off: u64 = r.original_position()
+        let field_name: str = r.read_unlimited_str()?
+        if field_name != "language" && field_name != "processed-by" && field_name != "sdk" {
+            fail WasmError.new(.InvalidCustomSection, name_off, "invalid producers field name")
+        }
+        let val_count: u32 = r.read_var_u32()?
+        let values: Vec<ProducersValue> = Vec.with_capacity<ProducersValue>(val_count.to_u64())
+        for _ in 0..val_count.to_u64() {
+            let vname: str = r.read_unlimited_str()?
+            let version: str = r.read_unlimited_str()?
+            values.push(ProducersValue { name: vname, version })
+        }
+        fields.push(ProducersField { name: field_name, values })
+    }
+    ensure_section_eof(r, "producers")?
+    ProducersSection { fields }
+}
+
+// ---------------------------------------------------------------------------
+// Complete Module Loader
+// ---------------------------------------------------------------------------
+
+/// Parse a complete WebAssembly binary module into a `Module` using default `WasmLimits`.
+/// Automatically decodes `"name"` and `"producers"` custom sections when well-formed
+/// (per the WebAssembly spec, malformed custom sections are preserved in `custom_sections`
+/// without failing module decoding).
+pub fn parse_module(bytes: [u8]) -> Module fails { WasmError } {
+    parse_module_with_limits(bytes, WasmLimits.default_limits())?
+}
+
+/// Parse a complete WebAssembly binary module into a `Module` with custom anti-DoS `WasmLimits`.
+pub fn parse_module_with_limits(bytes: [u8], limits: WasmLimits) -> Module fails { WasmError } {
+    let p: Parser = Parser.with_limits(bytes, limits)
+    let m: Module = Module.empty()
+    while true {
+        let .Some(payload) = p.next()? else { break }
+        match move payload {
+            .Version { version, .. } => m.version = version,
+            .CustomSection(cs) => {
+                m.section_count += 1u32
+                if cs.name == "name" && m.names.is_none() {
+                    let parsed_names: Option<NameSection> = try {
+                        .Some(parse_name_section(cs.data.view_of())?)
+                    } catch {
+                        WasmError { .. } => .None,
+                    }
+                    m.names = parsed_names
+                } else if cs.name == "producers" && m.producers.is_none() {
+                    let parsed_prod: Option<ProducersSection> = try {
+                        .Some(parse_producers_section(cs.data.view_of())?)
+                    } catch {
+                        WasmError { .. } => .None,
+                    }
+                    m.producers = parsed_prod
+                }
+                m.custom_sections.push(move cs)
+            }
+            .TypeSection(tys) => {
+                m.section_count += 1u32
+                m.types = tys
+            }
+            .ImportSection(imps) => {
+                m.section_count += 1u32
+                m.imports = imps
+            }
+            .FunctionSection(funcs) => {
+                m.section_count += 1u32
+                m.functions = funcs
+            }
+            .TableSection(tables) => {
+                m.section_count += 1u32
+                m.tables = tables
+            }
+            .MemorySection(mems) => {
+                m.section_count += 1u32
+                m.memories = mems
+            }
+            .GlobalSection(globs) => {
+                m.section_count += 1u32
+                m.globals = globs
+            }
+            .ExportSection(exps) => {
+                m.section_count += 1u32
+                m.exports = exps
+            }
+            .StartSection { func, .. } => {
+                m.section_count += 1u32
+                m.start = .Some(func)
+            }
+            .ElementSection(elems) => {
+                m.section_count += 1u32
+                m.elements = elems
+            }
+            .DataCountSection { count, .. } => {
+                m.section_count += 1u32
+                m.data_count = .Some(count)
+            }
+            .CodeSection(codes) => {
+                m.section_count += 1u32
+                m.codes = codes
+            }
+            .DataSection(datas) => {
+                m.section_count += 1u32
+                m.datas = datas
+            }
+            .End(_) => break,
+        }
+    }
+    m
+}

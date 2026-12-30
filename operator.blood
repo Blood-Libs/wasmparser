@@ -1,0 +1,1668 @@
+/// WebAssembly 2.0 instruction/operator AST (`Operator`, `SimdOp`) and streaming
+/// `OperatorReader` covering Core 1.0 + Multi-value + Sign-Extension (`0xC0..0xC4`) +
+/// Reference Types (`0xD0..0xD2`) + Prefixed `0xFC` (saturating float-to-int, bulk memory,
+/// bulk table) + Prefixed `0xFD` (complete SIMD128 instruction set).
+namespace wasmparser
+
+/// Stack signature classification for zero-immediate SIMD128 operations (`SimdOp`).
+@derive(Copy, Eq, Show)
+pub enum SimdSig {
+    /// `(v128) -> v128`
+    UnaryV128,
+    /// `(v128, v128) -> v128`
+    BinaryV128,
+    /// `(v128, v128, v128) -> v128` (`v128.bitselect`)
+    TernaryV128,
+    /// `(v128) -> i32` (`v128.any_true`, `*.all_true`, `*.bitmask`)
+    TestToI32,
+    /// `(v128, i32) -> v128` (vector shifts)
+    ShiftV128,
+    /// `(i32) -> v128` (`i8x16/i16x8/i32x4.splat`)
+    SplatI32,
+    /// `(i64) -> v128` (`i64x2.splat`)
+    SplatI64,
+    /// `(f32) -> v128` (`f32x4.splat`)
+    SplatF32,
+    /// `(f64) -> v128` (`f64x2.splat`)
+    SplatF64,
+}
+
+/// Zero-immediate WebAssembly 2.0 SIMD128 instructions (`0xFD` prefix).
+/// Instructions carrying immediates (`v128.load*`, `v128.store*`, `v128.const`,
+/// `i8x16.shuffle`, `extract_lane`, `replace_lane`, `load*_lane`, `store*_lane`)
+/// are represented directly on `Operator`.
+@derive(Copy, Eq, Show)
+pub enum SimdOp {
+    // Swizzle & Splats (0x0E..0x14)
+    I8x16Swizzle,
+    I8x16Splat,
+    I16x8Splat,
+    I32x4Splat,
+    I64x2Splat,
+    F32x4Splat,
+    F64x2Splat,
+
+    // Comparisons (0x23..0x4C)
+    I8x16Eq,
+    I8x16Ne,
+    I8x16LtS,
+    I8x16LtU,
+    I8x16GtS,
+    I8x16GtU,
+    I8x16LeS,
+    I8x16LeU,
+    I8x16GeS,
+    I8x16GeU,
+    I16x8Eq,
+    I16x8Ne,
+    I16x8LtS,
+    I16x8LtU,
+    I16x8GtS,
+    I16x8GtU,
+    I16x8LeS,
+    I16x8LeU,
+    I16x8GeS,
+    I16x8GeU,
+    I32x4Eq,
+    I32x4Ne,
+    I32x4LtS,
+    I32x4LtU,
+    I32x4GtS,
+    I32x4GtU,
+    I32x4LeS,
+    I32x4LeU,
+    I32x4GeS,
+    I32x4GeU,
+    F32x4Eq,
+    F32x4Ne,
+    F32x4Lt,
+    F32x4Gt,
+    F32x4Le,
+    F32x4Ge,
+    F64x2Eq,
+    F64x2Ne,
+    F64x2Lt,
+    F64x2Gt,
+    F64x2Le,
+    F64x2Ge,
+
+    // Bitwise & any_true (0x4D..0x53)
+    V128Not,
+    V128And,
+    V128AndNot,
+    V128Or,
+    V128Xor,
+    V128Bitselect,
+    V128AnyTrue,
+
+    // Float demote/promote (0x5E..0x5F)
+    F32x4DemoteF64x2Zero,
+    F64x2PromoteLowF32x4,
+
+    // i8x16 & mixed (0x60..0x7F)
+    I8x16Abs,
+    I8x16Neg,
+    I8x16Popcnt,
+    I8x16AllTrue,
+    I8x16Bitmask,
+    I8x16NarrowI16x8S,
+    I8x16NarrowI16x8U,
+    F32x4Ceil,
+    F32x4Floor,
+    F32x4Trunc,
+    F32x4Nearest,
+    I8x16Shl,
+    I8x16ShrS,
+    I8x16ShrU,
+    I8x16Add,
+    I8x16AddSatS,
+    I8x16AddSatU,
+    I8x16Sub,
+    I8x16SubSatS,
+    I8x16SubSatU,
+    F64x2Ceil,
+    F64x2Floor,
+    I8x16MinS,
+    I8x16MinU,
+    I8x16MaxS,
+    I8x16MaxU,
+    F64x2Trunc,
+    I8x16AvgrU,
+    I16x8ExtAddPairwiseI8x16S,
+    I16x8ExtAddPairwiseI8x16U,
+    I32x4ExtAddPairwiseI16x8S,
+    I32x4ExtAddPairwiseI16x8U,
+
+    // i16x8 (0x80..0x9F)
+    I16x8Abs,
+    I16x8Neg,
+    I16x8Q15MulrSatS,
+    I16x8AllTrue,
+    I16x8Bitmask,
+    I16x8NarrowI32x4S,
+    I16x8NarrowI32x4U,
+    I16x8ExtendLowI8x16S,
+    I16x8ExtendHighI8x16S,
+    I16x8ExtendLowI8x16U,
+    I16x8ExtendHighI8x16U,
+    I16x8Shl,
+    I16x8ShrS,
+    I16x8ShrU,
+    I16x8Add,
+    I16x8AddSatS,
+    I16x8AddSatU,
+    I16x8Sub,
+    I16x8SubSatS,
+    I16x8SubSatU,
+    F64x2Nearest,
+    I16x8Mul,
+    I16x8MinS,
+    I16x8MinU,
+    I16x8MaxS,
+    I16x8MaxU,
+    I16x8AvgrU,
+    I16x8ExtMulLowI8x16S,
+    I16x8ExtMulHighI8x16S,
+    I16x8ExtMulLowI8x16U,
+    I16x8ExtMulHighI8x16U,
+
+    // i32x4 (0xA0..0xBF)
+    I32x4Abs,
+    I32x4Neg,
+    I32x4AllTrue,
+    I32x4Bitmask,
+    I32x4ExtendLowI16x8S,
+    I32x4ExtendHighI16x8S,
+    I32x4ExtendLowI16x8U,
+    I32x4ExtendHighI16x8U,
+    I32x4Shl,
+    I32x4ShrS,
+    I32x4ShrU,
+    I32x4Add,
+    I32x4Sub,
+    I32x4Mul,
+    I32x4MinS,
+    I32x4MinU,
+    I32x4MaxS,
+    I32x4MaxU,
+    I32x4DotI16x8S,
+    I32x4ExtMulLowI16x8S,
+    I32x4ExtMulHighI16x8S,
+    I32x4ExtMulLowI16x8U,
+    I32x4ExtMulHighI16x8U,
+
+    // i64x2 (0xC0..0xDF)
+    I64x2Abs,
+    I64x2Neg,
+    I64x2AllTrue,
+    I64x2Bitmask,
+    I64x2ExtendLowI32x4S,
+    I64x2ExtendHighI32x4S,
+    I64x2ExtendLowI32x4U,
+    I64x2ExtendHighI32x4U,
+    I64x2Shl,
+    I64x2ShrS,
+    I64x2ShrU,
+    I64x2Add,
+    I64x2Sub,
+    I64x2Mul,
+    I64x2Eq,
+    I64x2Ne,
+    I64x2LtS,
+    I64x2GtS,
+    I64x2LeS,
+    I64x2GeS,
+    I64x2ExtMulLowI32x4S,
+    I64x2ExtMulHighI32x4S,
+    I64x2ExtMulLowI32x4U,
+    I64x2ExtMulHighI32x4U,
+
+    // f32x4 & f64x2 arithmetic & conversions (0xE0..0xFF)
+    F32x4Abs,
+    F32x4Neg,
+    F32x4Sqrt,
+    F32x4Add,
+    F32x4Sub,
+    F32x4Mul,
+    F32x4Div,
+    F32x4Min,
+    F32x4Max,
+    F32x4PMin,
+    F32x4PMax,
+    F64x2Abs,
+    F64x2Neg,
+    F64x2Sqrt,
+    F64x2Add,
+    F64x2Sub,
+    F64x2Mul,
+    F64x2Div,
+    F64x2Min,
+    F64x2Max,
+    F64x2PMin,
+    F64x2PMax,
+    I32x4TruncSatF32x4S,
+    I32x4TruncSatF32x4U,
+    F32x4ConvertI32x4S,
+    F32x4ConvertI32x4U,
+    I32x4TruncSatF64x2SZero,
+    I32x4TruncSatF64x2UZero,
+    F64x2ConvertLowI32x4S,
+    F64x2ConvertLowI32x4U,
+}
+
+/// Operand-stack signature of a zero-immediate SIMD128 instruction.
+pub fn SimdOp.sig(op: SimdOp) -> SimdSig {
+    match op {
+        .I8x16Splat | .I16x8Splat | .I32x4Splat => .SplatI32,
+        .I64x2Splat => .SplatI64,
+        .F32x4Splat => .SplatF32,
+        .F64x2Splat => .SplatF64,
+        .V128Bitselect => .TernaryV128,
+        .V128AnyTrue
+        | .I8x16AllTrue
+        | .I8x16Bitmask
+        | .I16x8AllTrue
+        | .I16x8Bitmask
+        | .I32x4AllTrue
+        | .I32x4Bitmask
+        | .I64x2AllTrue
+        | .I64x2Bitmask => .TestToI32,
+        .I8x16Shl
+        | .I8x16ShrS
+        | .I8x16ShrU
+        | .I16x8Shl
+        | .I16x8ShrS
+        | .I16x8ShrU
+        | .I32x4Shl
+        | .I32x4ShrS
+        | .I32x4ShrU
+        | .I64x2Shl
+        | .I64x2ShrS
+        | .I64x2ShrU => .ShiftV128,
+        .V128Not
+        | .F32x4DemoteF64x2Zero
+        | .F64x2PromoteLowF32x4
+        | .I8x16Abs
+        | .I8x16Neg
+        | .I8x16Popcnt
+        | .F32x4Ceil
+        | .F32x4Floor
+        | .F32x4Trunc
+        | .F32x4Nearest
+        | .F64x2Ceil
+        | .F64x2Floor
+        | .F64x2Trunc
+        | .I16x8ExtAddPairwiseI8x16S
+        | .I16x8ExtAddPairwiseI8x16U
+        | .I32x4ExtAddPairwiseI16x8S
+        | .I32x4ExtAddPairwiseI16x8U
+        | .I16x8Abs
+        | .I16x8Neg
+        | .I16x8ExtendLowI8x16S
+        | .I16x8ExtendHighI8x16S
+        | .I16x8ExtendLowI8x16U
+        | .I16x8ExtendHighI8x16U
+        | .F64x2Nearest
+        | .I32x4Abs
+        | .I32x4Neg
+        | .I32x4ExtendLowI16x8S
+        | .I32x4ExtendHighI16x8S
+        | .I32x4ExtendLowI16x8U
+        | .I32x4ExtendHighI16x8U
+        | .I64x2Abs
+        | .I64x2Neg
+        | .I64x2ExtendLowI32x4S
+        | .I64x2ExtendHighI32x4S
+        | .I64x2ExtendLowI32x4U
+        | .I64x2ExtendHighI32x4U
+        | .F32x4Abs
+        | .F32x4Neg
+        | .F32x4Sqrt
+        | .F64x2Abs
+        | .F64x2Neg
+        | .F64x2Sqrt
+        | .I32x4TruncSatF32x4S
+        | .I32x4TruncSatF32x4U
+        | .F32x4ConvertI32x4S
+        | .F32x4ConvertI32x4U
+        | .I32x4TruncSatF64x2SZero
+        | .I32x4TruncSatF64x2UZero
+        | .F64x2ConvertLowI32x4S
+        | .F64x2ConvertLowI32x4U => .UnaryV128,
+        _ => .BinaryV128,
+    }
+}
+
+/// Official WebAssembly Text Format (WAT) mnemonic for a `SimdOp`.
+pub fn SimdOp.wat_name(op: SimdOp) -> str {
+    match op {
+        .I8x16Swizzle => "i8x16.swizzle",
+        .I8x16Splat => "i8x16.splat",
+        .I16x8Splat => "i16x8.splat",
+        .I32x4Splat => "i32x4.splat",
+        .I64x2Splat => "i64x2.splat",
+        .F32x4Splat => "f32x4.splat",
+        .F64x2Splat => "f64x2.splat",
+        .I8x16Eq => "i8x16.eq",
+        .I8x16Ne => "i8x16.ne",
+        .I8x16LtS => "i8x16.lt_s",
+        .I8x16LtU => "i8x16.lt_u",
+        .I8x16GtS => "i8x16.gt_s",
+        .I8x16GtU => "i8x16.gt_u",
+        .I8x16LeS => "i8x16.le_s",
+        .I8x16LeU => "i8x16.le_u",
+        .I8x16GeS => "i8x16.ge_s",
+        .I8x16GeU => "i8x16.ge_u",
+        .I16x8Eq => "i16x8.eq",
+        .I16x8Ne => "i16x8.ne",
+        .I16x8LtS => "i16x8.lt_s",
+        .I16x8LtU => "i16x8.lt_u",
+        .I16x8GtS => "i16x8.gt_s",
+        .I16x8GtU => "i16x8.gt_u",
+        .I16x8LeS => "i16x8.le_s",
+        .I16x8LeU => "i16x8.le_u",
+        .I16x8GeS => "i16x8.ge_s",
+        .I16x8GeU => "i16x8.ge_u",
+        .I32x4Eq => "i32x4.eq",
+        .I32x4Ne => "i32x4.ne",
+        .I32x4LtS => "i32x4.lt_s",
+        .I32x4LtU => "i32x4.lt_u",
+        .I32x4GtS => "i32x4.gt_s",
+        .I32x4GtU => "i32x4.gt_u",
+        .I32x4LeS => "i32x4.le_s",
+        .I32x4LeU => "i32x4.le_u",
+        .I32x4GeS => "i32x4.ge_s",
+        .I32x4GeU => "i32x4.ge_u",
+        .F32x4Eq => "f32x4.eq",
+        .F32x4Ne => "f32x4.ne",
+        .F32x4Lt => "f32x4.lt",
+        .F32x4Gt => "f32x4.gt",
+        .F32x4Le => "f32x4.le",
+        .F32x4Ge => "f32x4.ge",
+        .F64x2Eq => "f64x2.eq",
+        .F64x2Ne => "f64x2.ne",
+        .F64x2Lt => "f64x2.lt",
+        .F64x2Gt => "f64x2.gt",
+        .F64x2Le => "f64x2.le",
+        .F64x2Ge => "f64x2.ge",
+        .V128Not => "v128.not",
+        .V128And => "v128.and",
+        .V128AndNot => "v128.andnot",
+        .V128Or => "v128.or",
+        .V128Xor => "v128.xor",
+        .V128Bitselect => "v128.bitselect",
+        .V128AnyTrue => "v128.any_true",
+        .F32x4DemoteF64x2Zero => "f32x4.demote_f64x2_zero",
+        .F64x2PromoteLowF32x4 => "f64x2.promote_low_f32x4",
+        .I8x16Abs => "i8x16.abs",
+        .I8x16Neg => "i8x16.neg",
+        .I8x16Popcnt => "i8x16.popcnt",
+        .I8x16AllTrue => "i8x16.all_true",
+        .I8x16Bitmask => "i8x16.bitmask",
+        .I8x16NarrowI16x8S => "i8x16.narrow_i16x8_s",
+        .I8x16NarrowI16x8U => "i8x16.narrow_i16x8_u",
+        .F32x4Ceil => "f32x4.ceil",
+        .F32x4Floor => "f32x4.floor",
+        .F32x4Trunc => "f32x4.trunc",
+        .F32x4Nearest => "f32x4.nearest",
+        .I8x16Shl => "i8x16.shl",
+        .I8x16ShrS => "i8x16.shr_s",
+        .I8x16ShrU => "i8x16.shr_u",
+        .I8x16Add => "i8x16.add",
+        .I8x16AddSatS => "i8x16.add_sat_s",
+        .I8x16AddSatU => "i8x16.add_sat_u",
+        .I8x16Sub => "i8x16.sub",
+        .I8x16SubSatS => "i8x16.sub_sat_s",
+        .I8x16SubSatU => "i8x16.sub_sat_u",
+        .F64x2Ceil => "f64x2.ceil",
+        .F64x2Floor => "f64x2.floor",
+        .I8x16MinS => "i8x16.min_s",
+        .I8x16MinU => "i8x16.min_u",
+        .I8x16MaxS => "i8x16.max_s",
+        .I8x16MaxU => "i8x16.max_u",
+        .F64x2Trunc => "f64x2.trunc",
+        .I8x16AvgrU => "i8x16.avgr_u",
+        .I16x8ExtAddPairwiseI8x16S => "i16x8.extadd_pairwise_i8x16_s",
+        .I16x8ExtAddPairwiseI8x16U => "i16x8.extadd_pairwise_i8x16_u",
+        .I32x4ExtAddPairwiseI16x8S => "i32x4.extadd_pairwise_i16x8_s",
+        .I32x4ExtAddPairwiseI16x8U => "i32x4.extadd_pairwise_i16x8_u",
+        .I16x8Abs => "i16x8.abs",
+        .I16x8Neg => "i16x8.neg",
+        .I16x8Q15MulrSatS => "i16x8.q15mulr_sat_s",
+        .I16x8AllTrue => "i16x8.all_true",
+        .I16x8Bitmask => "i16x8.bitmask",
+        .I16x8NarrowI32x4S => "i16x8.narrow_i32x4_s",
+        .I16x8NarrowI32x4U => "i16x8.narrow_i32x4_u",
+        .I16x8ExtendLowI8x16S => "i16x8.extend_low_i8x16_s",
+        .I16x8ExtendHighI8x16S => "i16x8.extend_high_i8x16_s",
+        .I16x8ExtendLowI8x16U => "i16x8.extend_low_i8x16_u",
+        .I16x8ExtendHighI8x16U => "i16x8.extend_high_i8x16_u",
+        .I16x8Shl => "i16x8.shl",
+        .I16x8ShrS => "i16x8.shr_s",
+        .I16x8ShrU => "i16x8.shr_u",
+        .I16x8Add => "i16x8.add",
+        .I16x8AddSatS => "i16x8.add_sat_s",
+        .I16x8AddSatU => "i16x8.add_sat_u",
+        .I16x8Sub => "i16x8.sub",
+        .I16x8SubSatS => "i16x8.sub_sat_s",
+        .I16x8SubSatU => "i16x8.sub_sat_u",
+        .F64x2Nearest => "f64x2.nearest",
+        .I16x8Mul => "i16x8.mul",
+        .I16x8MinS => "i16x8.min_s",
+        .I16x8MinU => "i16x8.min_u",
+        .I16x8MaxS => "i16x8.max_s",
+        .I16x8MaxU => "i16x8.max_u",
+        .I16x8AvgrU => "i16x8.avgr_u",
+        .I16x8ExtMulLowI8x16S => "i16x8.extmul_low_i8x16_s",
+        .I16x8ExtMulHighI8x16S => "i16x8.extmul_high_i8x16_s",
+        .I16x8ExtMulLowI8x16U => "i16x8.extmul_low_i8x16_u",
+        .I16x8ExtMulHighI8x16U => "i16x8.extmul_high_i8x16_u",
+        .I32x4Abs => "i32x4.abs",
+        .I32x4Neg => "i32x4.neg",
+        .I32x4AllTrue => "i32x4.all_true",
+        .I32x4Bitmask => "i32x4.bitmask",
+        .I32x4ExtendLowI16x8S => "i32x4.extend_low_i16x8_s",
+        .I32x4ExtendHighI16x8S => "i32x4.extend_high_i16x8_s",
+        .I32x4ExtendLowI16x8U => "i32x4.extend_low_i16x8_u",
+        .I32x4ExtendHighI16x8U => "i32x4.extend_high_i16x8_u",
+        .I32x4Shl => "i32x4.shl",
+        .I32x4ShrS => "i32x4.shr_s",
+        .I32x4ShrU => "i32x4.shr_u",
+        .I32x4Add => "i32x4.add",
+        .I32x4Sub => "i32x4.sub",
+        .I32x4Mul => "i32x4.mul",
+        .I32x4MinS => "i32x4.min_s",
+        .I32x4MinU => "i32x4.min_u",
+        .I32x4MaxS => "i32x4.max_s",
+        .I32x4MaxU => "i32x4.max_u",
+        .I32x4DotI16x8S => "i32x4.dot_i16x8_s",
+        .I32x4ExtMulLowI16x8S => "i32x4.extmul_low_i16x8_s",
+        .I32x4ExtMulHighI16x8S => "i32x4.extmul_high_i16x8_s",
+        .I32x4ExtMulLowI16x8U => "i32x4.extmul_low_i16x8_u",
+        .I32x4ExtMulHighI16x8U => "i32x4.extmul_high_i16x8_u",
+        .I64x2Abs => "i64x2.abs",
+        .I64x2Neg => "i64x2.neg",
+        .I64x2AllTrue => "i64x2.all_true",
+        .I64x2Bitmask => "i64x2.bitmask",
+        .I64x2ExtendLowI32x4S => "i64x2.extend_low_i32x4_s",
+        .I64x2ExtendHighI32x4S => "i64x2.extend_high_i32x4_s",
+        .I64x2ExtendLowI32x4U => "i64x2.extend_low_i32x4_u",
+        .I64x2ExtendHighI32x4U => "i64x2.extend_high_i32x4_u",
+        .I64x2Shl => "i64x2.shl",
+        .I64x2ShrS => "i64x2.shr_s",
+        .I64x2ShrU => "i64x2.shr_u",
+        .I64x2Add => "i64x2.add",
+        .I64x2Sub => "i64x2.sub",
+        .I64x2Mul => "i64x2.mul",
+        .I64x2Eq => "i64x2.eq",
+        .I64x2Ne => "i64x2.ne",
+        .I64x2LtS => "i64x2.lt_s",
+        .I64x2GtS => "i64x2.gt_s",
+        .I64x2LeS => "i64x2.le_s",
+        .I64x2GeS => "i64x2.ge_s",
+        .I64x2ExtMulLowI32x4S => "i64x2.extmul_low_i32x4_s",
+        .I64x2ExtMulHighI32x4S => "i64x2.extmul_high_i32x4_s",
+        .I64x2ExtMulLowI32x4U => "i64x2.extmul_low_i32x4_u",
+        .I64x2ExtMulHighI32x4U => "i64x2.extmul_high_i32x4_u",
+        .F32x4Abs => "f32x4.abs",
+        .F32x4Neg => "f32x4.neg",
+        .F32x4Sqrt => "f32x4.sqrt",
+        .F32x4Add => "f32x4.add",
+        .F32x4Sub => "f32x4.sub",
+        .F32x4Mul => "f32x4.mul",
+        .F32x4Div => "f32x4.div",
+        .F32x4Min => "f32x4.min",
+        .F32x4Max => "f32x4.max",
+        .F32x4PMin => "f32x4.pmin",
+        .F32x4PMax => "f32x4.pmax",
+        .F64x2Abs => "f64x2.abs",
+        .F64x2Neg => "f64x2.neg",
+        .F64x2Sqrt => "f64x2.sqrt",
+        .F64x2Add => "f64x2.add",
+        .F64x2Sub => "f64x2.sub",
+        .F64x2Mul => "f64x2.mul",
+        .F64x2Div => "f64x2.div",
+        .F64x2Min => "f64x2.min",
+        .F64x2Max => "f64x2.max",
+        .F64x2PMin => "f64x2.pmin",
+        .F64x2PMax => "f64x2.pmax",
+        .I32x4TruncSatF32x4S => "i32x4.trunc_sat_f32x4_s",
+        .I32x4TruncSatF32x4U => "i32x4.trunc_sat_f32x4_u",
+        .F32x4ConvertI32x4S => "f32x4.convert_i32x4_s",
+        .F32x4ConvertI32x4U => "f32x4.convert_i32x4_u",
+        .I32x4TruncSatF64x2SZero => "i32x4.trunc_sat_f64x2_s_zero",
+        .I32x4TruncSatF64x2UZero => "i32x4.trunc_sat_f64x2_u_zero",
+        .F64x2ConvertLowI32x4S => "f64x2.convert_low_i32x4_s",
+        .F64x2ConvertLowI32x4U => "f64x2.convert_low_i32x4_u",
+    }
+}
+
+/// Decode a zero-immediate `0xFD` SIMD128 sub-opcode into `SimdOp`.
+priv fn decode_zero_imm_simd(code: u32) -> Option<SimdOp> {
+    match code {
+        0x0Eu32 => .Some(.I8x16Swizzle),
+        0x0Fu32 => .Some(.I8x16Splat),
+        0x10u32 => .Some(.I16x8Splat),
+        0x11u32 => .Some(.I32x4Splat),
+        0x12u32 => .Some(.I64x2Splat),
+        0x13u32 => .Some(.F32x4Splat),
+        0x14u32 => .Some(.F64x2Splat),
+        0x23u32 => .Some(.I8x16Eq),
+        0x24u32 => .Some(.I8x16Ne),
+        0x25u32 => .Some(.I8x16LtS),
+        0x26u32 => .Some(.I8x16LtU),
+        0x27u32 => .Some(.I8x16GtS),
+        0x28u32 => .Some(.I8x16GtU),
+        0x29u32 => .Some(.I8x16LeS),
+        0x2Au32 => .Some(.I8x16LeU),
+        0x2Bu32 => .Some(.I8x16GeS),
+        0x2Cu32 => .Some(.I8x16GeU),
+        0x2Du32 => .Some(.I16x8Eq),
+        0x2Eu32 => .Some(.I16x8Ne),
+        0x2Fu32 => .Some(.I16x8LtS),
+        0x30u32 => .Some(.I16x8LtU),
+        0x31u32 => .Some(.I16x8GtS),
+        0x32u32 => .Some(.I16x8GtU),
+        0x33u32 => .Some(.I16x8LeS),
+        0x34u32 => .Some(.I16x8LeU),
+        0x35u32 => .Some(.I16x8GeS),
+        0x36u32 => .Some(.I16x8GeU),
+        0x37u32 => .Some(.I32x4Eq),
+        0x38u32 => .Some(.I32x4Ne),
+        0x39u32 => .Some(.I32x4LtS),
+        0x3Au32 => .Some(.I32x4LtU),
+        0x3Bu32 => .Some(.I32x4GtS),
+        0x3Cu32 => .Some(.I32x4GtU),
+        0x3Du32 => .Some(.I32x4LeS),
+        0x3Eu32 => .Some(.I32x4LeU),
+        0x3Fu32 => .Some(.I32x4GeS),
+        0x40u32 => .Some(.I32x4GeU),
+        0x41u32 => .Some(.F32x4Eq),
+        0x42u32 => .Some(.F32x4Ne),
+        0x43u32 => .Some(.F32x4Lt),
+        0x44u32 => .Some(.F32x4Gt),
+        0x45u32 => .Some(.F32x4Le),
+        0x46u32 => .Some(.F32x4Ge),
+        0x47u32 => .Some(.F64x2Eq),
+        0x48u32 => .Some(.F64x2Ne),
+        0x49u32 => .Some(.F64x2Lt),
+        0x4Au32 => .Some(.F64x2Gt),
+        0x4Bu32 => .Some(.F64x2Le),
+        0x4Cu32 => .Some(.F64x2Ge),
+        0x4Du32 => .Some(.V128Not),
+        0x4Eu32 => .Some(.V128And),
+        0x4Fu32 => .Some(.V128AndNot),
+        0x50u32 => .Some(.V128Or),
+        0x51u32 => .Some(.V128Xor),
+        0x52u32 => .Some(.V128Bitselect),
+        0x53u32 => .Some(.V128AnyTrue),
+        0x5Eu32 => .Some(.F32x4DemoteF64x2Zero),
+        0x5Fu32 => .Some(.F64x2PromoteLowF32x4),
+        0x60u32 => .Some(.I8x16Abs),
+        0x61u32 => .Some(.I8x16Neg),
+        0x62u32 => .Some(.I8x16Popcnt),
+        0x63u32 => .Some(.I8x16AllTrue),
+        0x64u32 => .Some(.I8x16Bitmask),
+        0x65u32 => .Some(.I8x16NarrowI16x8S),
+        0x66u32 => .Some(.I8x16NarrowI16x8U),
+        0x67u32 => .Some(.F32x4Ceil),
+        0x68u32 => .Some(.F32x4Floor),
+        0x69u32 => .Some(.F32x4Trunc),
+        0x6Au32 => .Some(.F32x4Nearest),
+        0x6Bu32 => .Some(.I8x16Shl),
+        0x6Cu32 => .Some(.I8x16ShrS),
+        0x6Du32 => .Some(.I8x16ShrU),
+        0x6Eu32 => .Some(.I8x16Add),
+        0x6Fu32 => .Some(.I8x16AddSatS),
+        0x70u32 => .Some(.I8x16AddSatU),
+        0x71u32 => .Some(.I8x16Sub),
+        0x72u32 => .Some(.I8x16SubSatS),
+        0x73u32 => .Some(.I8x16SubSatU),
+        0x74u32 => .Some(.F64x2Ceil),
+        0x75u32 => .Some(.F64x2Floor),
+        0x76u32 => .Some(.I8x16MinS),
+        0x77u32 => .Some(.I8x16MinU),
+        0x78u32 => .Some(.I8x16MaxS),
+        0x79u32 => .Some(.I8x16MaxU),
+        0x7Au32 => .Some(.F64x2Trunc),
+        0x7Bu32 => .Some(.I8x16AvgrU),
+        0x7Cu32 => .Some(.I16x8ExtAddPairwiseI8x16S),
+        0x7Du32 => .Some(.I16x8ExtAddPairwiseI8x16U),
+        0x7Eu32 => .Some(.I32x4ExtAddPairwiseI16x8S),
+        0x7Fu32 => .Some(.I32x4ExtAddPairwiseI16x8U),
+        0x80u32 => .Some(.I16x8Abs),
+        0x81u32 => .Some(.I16x8Neg),
+        0x82u32 => .Some(.I16x8Q15MulrSatS),
+        0x83u32 => .Some(.I16x8AllTrue),
+        0x84u32 => .Some(.I16x8Bitmask),
+        0x85u32 => .Some(.I16x8NarrowI32x4S),
+        0x86u32 => .Some(.I16x8NarrowI32x4U),
+        0x87u32 => .Some(.I16x8ExtendLowI8x16S),
+        0x88u32 => .Some(.I16x8ExtendHighI8x16S),
+        0x89u32 => .Some(.I16x8ExtendLowI8x16U),
+        0x8Au32 => .Some(.I16x8ExtendHighI8x16U),
+        0x8Bu32 => .Some(.I16x8Shl),
+        0x8Cu32 => .Some(.I16x8ShrS),
+        0x8Du32 => .Some(.I16x8ShrU),
+        0x8Eu32 => .Some(.I16x8Add),
+        0x8Fu32 => .Some(.I16x8AddSatS),
+        0x90u32 => .Some(.I16x8AddSatU),
+        0x91u32 => .Some(.I16x8Sub),
+        0x92u32 => .Some(.I16x8SubSatS),
+        0x93u32 => .Some(.I16x8SubSatU),
+        0x94u32 => .Some(.F64x2Nearest),
+        0x95u32 => .Some(.I16x8Mul),
+        0x96u32 => .Some(.I16x8MinS),
+        0x97u32 => .Some(.I16x8MinU),
+        0x98u32 => .Some(.I16x8MaxS),
+        0x99u32 => .Some(.I16x8MaxU),
+        0x9Bu32 => .Some(.I16x8AvgrU),
+        0x9Cu32 => .Some(.I16x8ExtMulLowI8x16S),
+        0x9Du32 => .Some(.I16x8ExtMulHighI8x16S),
+        0x9Eu32 => .Some(.I16x8ExtMulLowI8x16U),
+        0x9Fu32 => .Some(.I16x8ExtMulHighI8x16U),
+        0xA0u32 => .Some(.I32x4Abs),
+        0xA1u32 => .Some(.I32x4Neg),
+        0xA3u32 => .Some(.I32x4AllTrue),
+        0xA4u32 => .Some(.I32x4Bitmask),
+        0xA7u32 => .Some(.I32x4ExtendLowI16x8S),
+        0xA8u32 => .Some(.I32x4ExtendHighI16x8S),
+        0xA9u32 => .Some(.I32x4ExtendLowI16x8U),
+        0xAAu32 => .Some(.I32x4ExtendHighI16x8U),
+        0xABu32 => .Some(.I32x4Shl),
+        0xACu32 => .Some(.I32x4ShrS),
+        0xADu32 => .Some(.I32x4ShrU),
+        0xAEu32 => .Some(.I32x4Add),
+        0xB1u32 => .Some(.I32x4Sub),
+        0xB5u32 => .Some(.I32x4Mul),
+        0xB6u32 => .Some(.I32x4MinS),
+        0xB7u32 => .Some(.I32x4MinU),
+        0xB8u32 => .Some(.I32x4MaxS),
+        0xB9u32 => .Some(.I32x4MaxU),
+        0xBAu32 => .Some(.I32x4DotI16x8S),
+        0xBCu32 => .Some(.I32x4ExtMulLowI16x8S),
+        0xBDu32 => .Some(.I32x4ExtMulHighI16x8S),
+        0xBEu32 => .Some(.I32x4ExtMulLowI16x8U),
+        0xBFu32 => .Some(.I32x4ExtMulHighI16x8U),
+        0xC0u32 => .Some(.I64x2Abs),
+        0xC1u32 => .Some(.I64x2Neg),
+        0xC3u32 => .Some(.I64x2AllTrue),
+        0xC4u32 => .Some(.I64x2Bitmask),
+        0xC7u32 => .Some(.I64x2ExtendLowI32x4S),
+        0xC8u32 => .Some(.I64x2ExtendHighI32x4S),
+        0xC9u32 => .Some(.I64x2ExtendLowI32x4U),
+        0xCAu32 => .Some(.I64x2ExtendHighI32x4U),
+        0xCBu32 => .Some(.I64x2Shl),
+        0xCCu32 => .Some(.I64x2ShrS),
+        0xCDu32 => .Some(.I64x2ShrU),
+        0xCEu32 => .Some(.I64x2Add),
+        0xD1u32 => .Some(.I64x2Sub),
+        0xD5u32 => .Some(.I64x2Mul),
+        0xD6u32 => .Some(.I64x2Eq),
+        0xD7u32 => .Some(.I64x2Ne),
+        0xD8u32 => .Some(.I64x2LtS),
+        0xD9u32 => .Some(.I64x2GtS),
+        0xDAu32 => .Some(.I64x2LeS),
+        0xDBu32 => .Some(.I64x2GeS),
+        0xDCu32 => .Some(.I64x2ExtMulLowI32x4S),
+        0xDDu32 => .Some(.I64x2ExtMulHighI32x4S),
+        0xDEu32 => .Some(.I64x2ExtMulLowI32x4U),
+        0xDFu32 => .Some(.I64x2ExtMulHighI32x4U),
+        0xE0u32 => .Some(.F32x4Abs),
+        0xE1u32 => .Some(.F32x4Neg),
+        0xE3u32 => .Some(.F32x4Sqrt),
+        0xE4u32 => .Some(.F32x4Add),
+        0xE5u32 => .Some(.F32x4Sub),
+        0xE6u32 => .Some(.F32x4Mul),
+        0xE7u32 => .Some(.F32x4Div),
+        0xE8u32 => .Some(.F32x4Min),
+        0xE9u32 => .Some(.F32x4Max),
+        0xEAu32 => .Some(.F32x4PMin),
+        0xEBu32 => .Some(.F32x4PMax),
+        0xECu32 => .Some(.F64x2Abs),
+        0xEDu32 => .Some(.F64x2Neg),
+        0xEFu32 => .Some(.F64x2Sqrt),
+        0xF0u32 => .Some(.F64x2Add),
+        0xF1u32 => .Some(.F64x2Sub),
+        0xF2u32 => .Some(.F64x2Mul),
+        0xF3u32 => .Some(.F64x2Div),
+        0xF4u32 => .Some(.F64x2Min),
+        0xF5u32 => .Some(.F64x2Max),
+        0xF6u32 => .Some(.F64x2PMin),
+        0xF7u32 => .Some(.F64x2PMax),
+        0xF8u32 => .Some(.I32x4TruncSatF32x4S),
+        0xF9u32 => .Some(.I32x4TruncSatF32x4U),
+        0xFAu32 => .Some(.F32x4ConvertI32x4S),
+        0xFBu32 => .Some(.F32x4ConvertI32x4U),
+        0xFCu32 => .Some(.I32x4TruncSatF64x2SZero),
+        0xFDu32 => .Some(.I32x4TruncSatF64x2UZero),
+        0xFEu32 => .Some(.F64x2ConvertLowI32x4S),
+        0xFFu32 => .Some(.F64x2ConvertLowI32x4U),
+        _ => .None,
+    }
+}
+
+/// Complete WebAssembly 2.0 instruction / operator representation.
+@derive(Eq, Show)
+pub enum Operator {
+    // Control (0x00..0x11)
+    Unreachable,
+    Nop,
+    Block(BlockType),
+    Loop(BlockType),
+    If(BlockType),
+    Else,
+    End,
+    Br(u32),
+    BrIf(u32),
+    BrTable(BrTable),
+    Return,
+    Call(u32),
+    CallIndirect { type_index: u32, table_index: u32 },
+
+    // Parametric (0x1A..0x1C)
+    Drop,
+    Select,
+    TypedSelect(Vec<ValType>),
+
+    // Variable (0x20..0x24)
+    LocalGet(u32),
+    LocalSet(u32),
+    LocalTee(u32),
+    GlobalGet(u32),
+    GlobalSet(u32),
+
+    // Table (0x25..0x26)
+    TableGet(u32),
+    TableSet(u32),
+
+    // Memory (0x28..0x40)
+    I32Load(MemArg),
+    I64Load(MemArg),
+    F32Load(MemArg),
+    F64Load(MemArg),
+    I32Load8S(MemArg),
+    I32Load8U(MemArg),
+    I32Load16S(MemArg),
+    I32Load16U(MemArg),
+    I64Load8S(MemArg),
+    I64Load8U(MemArg),
+    I64Load16S(MemArg),
+    I64Load16U(MemArg),
+    I64Load32S(MemArg),
+    I64Load32U(MemArg),
+    I32Store(MemArg),
+    I64Store(MemArg),
+    F32Store(MemArg),
+    F64Store(MemArg),
+    I32Store8(MemArg),
+    I32Store16(MemArg),
+    I64Store8(MemArg),
+    I64Store16(MemArg),
+    I64Store32(MemArg),
+    MemorySize(u32),
+    MemoryGrow(u32),
+
+    // Constants (0x41..0x44)
+    I32Const(i32),
+    I64Const(i64),
+    F32Const(Ieee32),
+    F64Const(Ieee64),
+
+    // Numeric Comparisons (0x45..0x66)
+    I32Eqz,
+    I32Eq,
+    I32Ne,
+    I32LtS,
+    I32LtU,
+    I32GtS,
+    I32GtU,
+    I32LeS,
+    I32LeU,
+    I32GeS,
+    I32GeU,
+    I64Eqz,
+    I64Eq,
+    I64Ne,
+    I64LtS,
+    I64LtU,
+    I64GtS,
+    I64GtU,
+    I64LeS,
+    I64LeU,
+    I64GeS,
+    I64GeU,
+    F32Eq,
+    F32Ne,
+    F32Lt,
+    F32Gt,
+    F32Le,
+    F32Ge,
+    F64Eq,
+    F64Ne,
+    F64Lt,
+    F64Gt,
+    F64Le,
+    F64Ge,
+
+    // i32 ALU (0x67..0x78)
+    I32Clz,
+    I32Ctz,
+    I32Popcnt,
+    I32Add,
+    I32Sub,
+    I32Mul,
+    I32DivS,
+    I32DivU,
+    I32RemS,
+    I32RemU,
+    I32And,
+    I32Or,
+    I32Xor,
+    I32Shl,
+    I32ShrS,
+    I32ShrU,
+    I32Rotl,
+    I32Rotr,
+
+    // i64 ALU (0x79..0x8A)
+    I64Clz,
+    I64Ctz,
+    I64Popcnt,
+    I64Add,
+    I64Sub,
+    I64Mul,
+    I64DivS,
+    I64DivU,
+    I64RemS,
+    I64RemU,
+    I64And,
+    I64Or,
+    I64Xor,
+    I64Shl,
+    I64ShrS,
+    I64ShrU,
+    I64Rotl,
+    I64Rotr,
+
+    // f32 ALU (0x8B..0x98)
+    F32Abs,
+    F32Neg,
+    F32Ceil,
+    F32Floor,
+    F32Trunc,
+    F32Nearest,
+    F32Sqrt,
+    F32Add,
+    F32Sub,
+    F32Mul,
+    F32Div,
+    F32Min,
+    F32Max,
+    F32Copysign,
+
+    // f64 ALU (0x99..0xA6)
+    F64Abs,
+    F64Neg,
+    F64Ceil,
+    F64Floor,
+    F64Trunc,
+    F64Nearest,
+    F64Sqrt,
+    F64Add,
+    F64Sub,
+    F64Mul,
+    F64Div,
+    F64Min,
+    F64Max,
+    F64Copysign,
+
+    // Conversions (0xA7..0xBF)
+    I32WrapI64,
+    I32TruncF32S,
+    I32TruncF32U,
+    I32TruncF64S,
+    I32TruncF64U,
+    I64ExtendI32S,
+    I64ExtendI32U,
+    I64TruncF32S,
+    I64TruncF32U,
+    I64TruncF64S,
+    I64TruncF64U,
+    F32ConvertI32S,
+    F32ConvertI32U,
+    F32ConvertI64S,
+    F32ConvertI64U,
+    F32DemoteF64,
+    F64ConvertI32S,
+    F64ConvertI32U,
+    F64ConvertI64S,
+    F64ConvertI64U,
+    F64PromoteF32,
+    I32ReinterpretF32,
+    I64ReinterpretF64,
+    F32ReinterpretI32,
+    F64ReinterpretI64,
+
+    // Sign-Extension (0xC0..0xC4)
+    I32Extend8S,
+    I32Extend16S,
+    I64Extend8S,
+    I64Extend16S,
+    I64Extend32S,
+
+    // Reference Types (0xD0..0xD2)
+    RefNull(RefType),
+    RefIsNull,
+    RefFunc(u32),
+
+    // Prefixed 0xFC: Non-trapping Float-to-Int (0x00..0x07)
+    I32TruncSatF32S,
+    I32TruncSatF32U,
+    I32TruncSatF64S,
+    I32TruncSatF64U,
+    I64TruncSatF32S,
+    I64TruncSatF32U,
+    I64TruncSatF64S,
+    I64TruncSatF64U,
+
+    // Prefixed 0xFC: Bulk Memory & Bulk Table (0x08..0x11)
+    MemoryInit { data_index: u32, mem: u32 },
+    DataDrop(u32),
+    MemoryCopy { dst_mem: u32, src_mem: u32 },
+    MemoryFill(u32),
+    TableInit { elem_index: u32, table: u32 },
+    ElemDrop(u32),
+    TableCopy { dst_table: u32, src_table: u32 },
+    TableGrow(u32),
+    TableSize(u32),
+    TableFill(u32),
+
+    // Prefixed 0xFD: SIMD128 with immediates
+    V128Load(MemArg),
+    V128Load8x8S(MemArg),
+    V128Load8x8U(MemArg),
+    V128Load16x4S(MemArg),
+    V128Load16x4U(MemArg),
+    V128Load32x2S(MemArg),
+    V128Load32x2U(MemArg),
+    V128Load8Splat(MemArg),
+    V128Load16Splat(MemArg),
+    V128Load32Splat(MemArg),
+    V128Load64Splat(MemArg),
+    V128Load32Zero(MemArg),
+    V128Load64Zero(MemArg),
+    V128Store(MemArg),
+    V128Load8Lane { memarg: MemArg, lane: u8 },
+    V128Load16Lane { memarg: MemArg, lane: u8 },
+    V128Load32Lane { memarg: MemArg, lane: u8 },
+    V128Load64Lane { memarg: MemArg, lane: u8 },
+    V128Store8Lane { memarg: MemArg, lane: u8 },
+    V128Store16Lane { memarg: MemArg, lane: u8 },
+    V128Store32Lane { memarg: MemArg, lane: u8 },
+    V128Store64Lane { memarg: MemArg, lane: u8 },
+    V128Const(V128),
+    I8x16Shuffle([u8; 16]),
+    I8x16ExtractLaneS(u8),
+    I8x16ExtractLaneU(u8),
+    I8x16ReplaceLane(u8),
+    I16x8ExtractLaneS(u8),
+    I16x8ExtractLaneU(u8),
+    I16x8ReplaceLane(u8),
+    I32x4ExtractLane(u8),
+    I32x4ReplaceLane(u8),
+    I64x2ExtractLane(u8),
+    I64x2ReplaceLane(u8),
+    F32x4ExtractLane(u8),
+    F32x4ReplaceLane(u8),
+    F64x2ExtractLane(u8),
+    F64x2ReplaceLane(u8),
+
+    // Prefixed 0xFD: Zero-immediate SIMD128 instructions
+    Simd(SimdOp),
+}
+
+/// Whether an operator belongs to the SIMD128 (`0xFD`) instruction set.
+pub fn Operator.is_simd(op: Operator) -> bool {
+    match op {
+        .V128Load(_)
+        | .V128Load8x8S(_)
+        | .V128Load8x8U(_)
+        | .V128Load16x4S(_)
+        | .V128Load16x4U(_)
+        | .V128Load32x2S(_)
+        | .V128Load32x2U(_)
+        | .V128Load8Splat(_)
+        | .V128Load16Splat(_)
+        | .V128Load32Splat(_)
+        | .V128Load64Splat(_)
+        | .V128Load32Zero(_)
+        | .V128Load64Zero(_)
+        | .V128Store(_)
+        | .V128Load8Lane { .. }
+        | .V128Load16Lane { .. }
+        | .V128Load32Lane { .. }
+        | .V128Load64Lane { .. }
+        | .V128Store8Lane { .. }
+        | .V128Store16Lane { .. }
+        | .V128Store32Lane { .. }
+        | .V128Store64Lane { .. }
+        | .V128Const(_)
+        | .I8x16Shuffle(_)
+        | .I8x16ExtractLaneS(_)
+        | .I8x16ExtractLaneU(_)
+        | .I8x16ReplaceLane(_)
+        | .I16x8ExtractLaneS(_)
+        | .I16x8ExtractLaneU(_)
+        | .I16x8ReplaceLane(_)
+        | .I32x4ExtractLane(_)
+        | .I32x4ReplaceLane(_)
+        | .I64x2ExtractLane(_)
+        | .I64x2ReplaceLane(_)
+        | .F32x4ExtractLane(_)
+        | .F32x4ReplaceLane(_)
+        | .F64x2ExtractLane(_)
+        | .F64x2ReplaceLane(_)
+        | .Simd(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether an operator belongs to bulk memory or bulk table instructions.
+pub fn Operator.is_bulk_memory(op: Operator) -> bool {
+    match op {
+        .MemoryInit { .. }
+        | .DataDrop(_)
+        | .MemoryCopy { .. }
+        | .MemoryFill(_)
+        | .TableInit { .. }
+        | .ElemDrop(_)
+        | .TableCopy { .. }
+        | .TableGrow(_)
+        | .TableSize(_)
+        | .TableFill(_) => true,
+        _ => false,
+    }
+}
+
+/// Control frame kind tracked syntactically by `OperatorReader`.
+@derive(Copy, Eq, Show)
+pub enum ControlFrameKind {
+    Function,
+    Block,
+    Loop,
+    If,
+    Else,
+}
+
+/// Decoding options for `OperatorReader` controlling post-MVP binary immediate widths.
+@derive(Copy, Eq, Show)
+pub struct OperatorOptions {
+    pub memory64: bool = false,
+    pub multi_memory: bool = false,
+}
+
+/// Default WebAssembly 2.0 operator decoding options (32-bit linear memory, single memory).
+pub fn OperatorOptions.wasm2() -> OperatorOptions {
+    OperatorOptions { memory64: false, multi_memory: false }
+}
+
+/// Streaming zero-copy WebAssembly instruction decoder over a `BinaryReader` slice.
+/// Tracks structured control blocks so `else` outside `if` and trailing bytes after the
+/// expression's closing `end` are rejected immediately.
+pub struct OperatorReader {
+    priv reader: BinaryReader,
+    priv frames: Vec<ControlFrameKind>,
+    priv limits: WasmLimits,
+    priv opts: OperatorOptions,
+}
+
+/// Construct an `OperatorReader` positioned at the start of a function body or constant expression.
+pub fn OperatorReader.new(reader: BinaryReader) -> OperatorReader {
+    OperatorReader.with_options(reader, WasmLimits.default_limits(), OperatorOptions.wasm2())
+}
+
+/// Construct an `OperatorReader` with explicit limits and multi-memory/memory64 decoding options.
+pub fn OperatorReader.with_options(
+    reader: BinaryReader,
+    limits: WasmLimits,
+    opts: OperatorOptions,
+) -> OperatorReader {
+    let frames: Vec<ControlFrameKind> = Vec.with_capacity<ControlFrameKind>(8u64)
+    frames.push(.Function)
+    OperatorReader { reader, frames, limits: limits.clone(), opts }
+}
+
+/// Whether all control frames (including the outer expression/function frame) have closed.
+pub fn OperatorReader.is_finished(r: OperatorReader) -> bool {
+    r.frames.is_empty()
+}
+
+/// Whether the underlying `BinaryReader` has reached EOF.
+pub fn OperatorReader.eof(r: OperatorReader) -> bool {
+    r.reader.eof()
+}
+
+/// Absolute stream offset of the next instruction byte.
+pub fn OperatorReader.original_position(r: OperatorReader) -> u64 {
+    r.reader.original_position()
+}
+
+/// Return the underlying `BinaryReader` at its current position.
+pub fn OperatorReader.into_reader(move r: OperatorReader) -> BinaryReader {
+    r.reader
+}
+
+priv fn read_memarg(
+    mut r: BinaryReader,
+    max_align: u8,
+    memory64: bool,
+    multi_memory: bool,
+) -> MemArg fails { WasmError } {
+    let off: u64 = r.original_position()
+    let flags_and_align: u32 = r.read_var_u32()?
+    let align_mask: u32 = 0x3Fu32
+    let align: u8 = (flags_and_align & align_mask).to_u8()
+    let flags: u32 = flags_and_align & 0xFFFF_FFC0u32
+    let memory: u32 = if multi_memory && (flags & 0x40u32) != 0u32 {
+        flags = flags ^ 0x40u32
+        r.read_var_u32()?
+    } else {
+        0u32
+    }
+    if flags != 0u32 {
+        fail WasmError.new(.InvalidEncoding, off, "malformed memarg: reserved flags bits set")
+    }
+    let offset: u64 = if memory64 {
+        r.read_var_u64()?
+    } else {
+        r.read_var_u32()?.to_u64()
+    }
+    MemArg { align, max_align, offset, memory }
+}
+
+priv fn read_mem_index_byte(mut r: BinaryReader, multi_memory: bool) -> u32 fails { WasmError } {
+    if multi_memory {
+        return r.read_var_u32()?
+    }
+    let off: u64 = r.original_position()
+    let b: u8 = r.read_u8()?
+    if b != 0u8 {
+        fail WasmError.new(.InvalidEncoding, off, "zero byte expected for memory immediate")
+    }
+    0u32
+}
+
+priv fn read_br_table(mut r: BinaryReader, max_targets: u32) -> BrTable fails { WasmError } {
+    let off: u64 = r.original_position()
+    let count: u32 = r.read_var_u32()?
+    if count > max_targets {
+        fail WasmError.new(.LimitExceeded, off, "br_table target count exceeds limit")
+    }
+    let targets: Vec<u32> = Vec.with_capacity<u32>(count.to_u64())
+    for _ in 0..count.to_u64() {
+        targets.push(r.read_var_u32()?)
+    }
+    let default_target: u32 = r.read_var_u32()?
+    BrTable { targets, default_target }
+}
+
+priv fn read_0xfc_operator(mut r: BinaryReader, op_off: u64, multi_memory: bool) -> Operator fails { WasmError } {
+    let code: u32 = r.read_var_u32()?
+    match code {
+        0x00u32 => .I32TruncSatF32S,
+        0x01u32 => .I32TruncSatF32U,
+        0x02u32 => .I32TruncSatF64S,
+        0x03u32 => .I32TruncSatF64U,
+        0x04u32 => .I64TruncSatF32S,
+        0x05u32 => .I64TruncSatF32U,
+        0x06u32 => .I64TruncSatF64S,
+        0x07u32 => .I64TruncSatF64U,
+        0x08u32 => {
+            let data_index: u32 = r.read_var_u32()?
+            let mem: u32 = read_mem_index_byte(mut r, multi_memory)?
+            .MemoryInit { data_index, mem }
+        }
+        0x09u32 => .DataDrop(r.read_var_u32()?),
+        0x0Au32 => {
+            let dst_mem: u32 = read_mem_index_byte(mut r, multi_memory)?
+            let src_mem: u32 = read_mem_index_byte(mut r, multi_memory)?
+            .MemoryCopy { dst_mem, src_mem }
+        }
+        0x0Bu32 => .MemoryFill(read_mem_index_byte(mut r, multi_memory)?),
+        0x0Cu32 => {
+            let elem_index: u32 = r.read_var_u32()?
+            let table: u32 = r.read_var_u32()?
+            .TableInit { elem_index, table }
+        }
+        0x0Du32 => .ElemDrop(r.read_var_u32()?),
+        0x0Eu32 => {
+            let dst_table: u32 = r.read_var_u32()?
+            let src_table: u32 = r.read_var_u32()?
+            .TableCopy { dst_table, src_table }
+        }
+        0x0Fu32 => .TableGrow(r.read_var_u32()?),
+        0x10u32 => .TableSize(r.read_var_u32()?),
+        0x11u32 => .TableFill(r.read_var_u32()?),
+        _ => fail WasmError.new(.InvalidOpcode, op_off, "unknown 0xFC sub-opcode"),
+    }
+}
+
+priv fn read_0xfd_operator(
+    mut r: BinaryReader,
+    op_off: u64,
+    memory64: bool,
+    multi_memory: bool,
+) -> Operator fails { WasmError } {
+    let code: u32 = r.read_var_u32()?
+    match code {
+        0x00u32 => .V128Load(read_memarg(mut r, 4u8, memory64, multi_memory)?),
+        0x01u32 => .V128Load8x8S(read_memarg(mut r, 3u8, memory64, multi_memory)?),
+        0x02u32 => .V128Load8x8U(read_memarg(mut r, 3u8, memory64, multi_memory)?),
+        0x03u32 => .V128Load16x4S(read_memarg(mut r, 3u8, memory64, multi_memory)?),
+        0x04u32 => .V128Load16x4U(read_memarg(mut r, 3u8, memory64, multi_memory)?),
+        0x05u32 => .V128Load32x2S(read_memarg(mut r, 3u8, memory64, multi_memory)?),
+        0x06u32 => .V128Load32x2U(read_memarg(mut r, 3u8, memory64, multi_memory)?),
+        0x07u32 => .V128Load8Splat(read_memarg(mut r, 0u8, memory64, multi_memory)?),
+        0x08u32 => .V128Load16Splat(read_memarg(mut r, 1u8, memory64, multi_memory)?),
+        0x09u32 => .V128Load32Splat(read_memarg(mut r, 2u8, memory64, multi_memory)?),
+        0x0Au32 => .V128Load64Splat(read_memarg(mut r, 3u8, memory64, multi_memory)?),
+        0x0Bu32 => .V128Store(read_memarg(mut r, 4u8, memory64, multi_memory)?),
+        0x0Cu32 => .V128Const(r.read_v128()?),
+        0x0Du32 => {
+            let s: [u8] = r.read_bytes(16u64)?
+            .I8x16Shuffle([
+                s[0u64], s[1u64], s[2u64], s[3u64],
+                s[4u64], s[5u64], s[6u64], s[7u64],
+                s[8u64], s[9u64], s[10u64], s[11u64],
+                s[12u64], s[13u64], s[14u64], s[15u64],
+            ])
+        }
+        0x15u32 => .I8x16ExtractLaneS(r.read_u8()?),
+        0x16u32 => .I8x16ExtractLaneU(r.read_u8()?),
+        0x17u32 => .I8x16ReplaceLane(r.read_u8()?),
+        0x18u32 => .I16x8ExtractLaneS(r.read_u8()?),
+        0x19u32 => .I16x8ExtractLaneU(r.read_u8()?),
+        0x1Au32 => .I16x8ReplaceLane(r.read_u8()?),
+        0x1Bu32 => .I32x4ExtractLane(r.read_u8()?),
+        0x1Cu32 => .I32x4ReplaceLane(r.read_u8()?),
+        0x1Du32 => .I64x2ExtractLane(r.read_u8()?),
+        0x1Eu32 => .I64x2ReplaceLane(r.read_u8()?),
+        0x1Fu32 => .F32x4ExtractLane(r.read_u8()?),
+        0x20u32 => .F32x4ReplaceLane(r.read_u8()?),
+        0x21u32 => .F64x2ExtractLane(r.read_u8()?),
+        0x22u32 => .F64x2ReplaceLane(r.read_u8()?),
+        0x54u32 => {
+            let memarg: MemArg = read_memarg(mut r, 0u8, memory64, multi_memory)?
+            let lane: u8 = r.read_u8()?
+            .V128Load8Lane { memarg, lane }
+        }
+        0x55u32 => {
+            let memarg: MemArg = read_memarg(mut r, 1u8, memory64, multi_memory)?
+            let lane: u8 = r.read_u8()?
+            .V128Load16Lane { memarg, lane }
+        }
+        0x56u32 => {
+            let memarg: MemArg = read_memarg(mut r, 2u8, memory64, multi_memory)?
+            let lane: u8 = r.read_u8()?
+            .V128Load32Lane { memarg, lane }
+        }
+        0x57u32 => {
+            let memarg: MemArg = read_memarg(mut r, 3u8, memory64, multi_memory)?
+            let lane: u8 = r.read_u8()?
+            .V128Load64Lane { memarg, lane }
+        }
+        0x58u32 => {
+            let memarg: MemArg = read_memarg(mut r, 0u8, memory64, multi_memory)?
+            let lane: u8 = r.read_u8()?
+            .V128Store8Lane { memarg, lane }
+        }
+        0x59u32 => {
+            let memarg: MemArg = read_memarg(mut r, 1u8, memory64, multi_memory)?
+            let lane: u8 = r.read_u8()?
+            .V128Store16Lane { memarg, lane }
+        }
+        0x5Au32 => {
+            let memarg: MemArg = read_memarg(mut r, 2u8, memory64, multi_memory)?
+            let lane: u8 = r.read_u8()?
+            .V128Store32Lane { memarg, lane }
+        }
+        0x5Bu32 => {
+            let memarg: MemArg = read_memarg(mut r, 3u8, memory64, multi_memory)?
+            let lane: u8 = r.read_u8()?
+            .V128Store64Lane { memarg, lane }
+        }
+        0x5Cu32 => .V128Load32Zero(read_memarg(mut r, 2u8, memory64, multi_memory)?),
+        0x5Du32 => .V128Load64Zero(read_memarg(mut r, 3u8, memory64, multi_memory)?),
+        _ => {
+            let .Some(s) = decode_zero_imm_simd(code) else {
+                fail WasmError.new(.InvalidOpcode, op_off, "unknown 0xFD SIMD sub-opcode")
+            }
+            .Simd(s)
+        }
+    }
+}
+
+/// Read the next `Operator` from this `OperatorReader`, updating the syntactic control stack.
+pub fn OperatorReader.read(mut r: OperatorReader) -> Operator fails { WasmError } {
+    if r.frames.is_empty() {
+        fail WasmError.new(.ControlFlowMismatch, r.reader.original_position(), "operators remaining after end of expression")
+    }
+    let op_off: u64 = r.reader.original_position()
+    let opcode: u8 = r.reader.read_u8()?
+    match opcode {
+        // Control
+        0x00u8 => .Unreachable,
+        0x01u8 => .Nop,
+        0x02u8 => {
+            if r.frames.len() >= r.limits.max_control_depth.to_u64() {
+                fail WasmError.new(.LimitExceeded, op_off, "control nesting depth exceeds limit")
+            }
+            let bt: BlockType = r.reader.read_block_type()?
+            r.frames.push(.Block)
+            .Block(bt)
+        }
+        0x03u8 => {
+            if r.frames.len() >= r.limits.max_control_depth.to_u64() {
+                fail WasmError.new(.LimitExceeded, op_off, "control nesting depth exceeds limit")
+            }
+            let bt: BlockType = r.reader.read_block_type()?
+            r.frames.push(.Loop)
+            .Loop(bt)
+        }
+        0x04u8 => {
+            if r.frames.len() >= r.limits.max_control_depth.to_u64() {
+                fail WasmError.new(.LimitExceeded, op_off, "control nesting depth exceeds limit")
+            }
+            let bt: BlockType = r.reader.read_block_type()?
+            r.frames.push(.If)
+            .If(bt)
+        }
+        0x05u8 => {
+            let top_idx: u64 = r.frames.len() - 1u64
+            if r.frames[top_idx] != .If {
+                fail WasmError.new(.ControlFlowMismatch, op_off, "else found outside if block")
+            }
+            let _ = r.frames.pop() catch { NotFound {} => .If }
+            r.frames.push(.Else)
+            .Else
+        }
+        0x0Bu8 => {
+            let _ = r.frames.pop() catch { NotFound {} => .Function }
+            .End
+        }
+        0x0Cu8 => .Br(r.reader.read_var_u32()?),
+        0x0Du8 => .BrIf(r.reader.read_var_u32()?),
+        0x0Eu8 => .BrTable(read_br_table(mut r.reader, r.limits.max_br_table_size)?),
+        0x0Fu8 => .Return,
+        0x10u8 => .Call(r.reader.read_var_u32()?),
+        0x11u8 => {
+            let type_index: u32 = r.reader.read_var_u32()?
+            let table_index: u32 = r.reader.read_var_u32()?
+            .CallIndirect { type_index, table_index }
+        }
+
+        // Parametric
+        0x1Au8 => .Drop,
+        0x1Bu8 => .Select,
+        0x1Cu8 => {
+            let cnt_off: u64 = r.reader.original_position()
+            let count: u32 = r.reader.read_var_u32()?
+            if count > 10u32 {
+                fail WasmError.new(.LimitExceeded, cnt_off, "typed select result count exceeds limit")
+            }
+            let tys: Vec<ValType> = Vec.with_capacity<ValType>(count.to_u64())
+            for _ in 0..count.to_u64() {
+                tys.push(r.reader.read_val_type()?)
+            }
+            .TypedSelect(move tys)
+        }
+
+        // Variable
+        0x20u8 => .LocalGet(r.reader.read_var_u32()?),
+        0x21u8 => .LocalSet(r.reader.read_var_u32()?),
+        0x22u8 => .LocalTee(r.reader.read_var_u32()?),
+        0x23u8 => .GlobalGet(r.reader.read_var_u32()?),
+        0x24u8 => .GlobalSet(r.reader.read_var_u32()?),
+
+        // Table
+        0x25u8 => .TableGet(r.reader.read_var_u32()?),
+        0x26u8 => .TableSet(r.reader.read_var_u32()?),
+
+        // Memory
+        0x28u8 => .I32Load(read_memarg(mut r.reader, 2u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x29u8 => .I64Load(read_memarg(mut r.reader, 3u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x2Au8 => .F32Load(read_memarg(mut r.reader, 2u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x2Bu8 => .F64Load(read_memarg(mut r.reader, 3u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x2Cu8 => .I32Load8S(read_memarg(mut r.reader, 0u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x2Du8 => .I32Load8U(read_memarg(mut r.reader, 0u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x2Eu8 => .I32Load16S(read_memarg(mut r.reader, 1u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x2Fu8 => .I32Load16U(read_memarg(mut r.reader, 1u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x30u8 => .I64Load8S(read_memarg(mut r.reader, 0u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x31u8 => .I64Load8U(read_memarg(mut r.reader, 0u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x32u8 => .I64Load16S(read_memarg(mut r.reader, 1u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x33u8 => .I64Load16U(read_memarg(mut r.reader, 1u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x34u8 => .I64Load32S(read_memarg(mut r.reader, 2u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x35u8 => .I64Load32U(read_memarg(mut r.reader, 2u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x36u8 => .I32Store(read_memarg(mut r.reader, 2u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x37u8 => .I64Store(read_memarg(mut r.reader, 3u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x38u8 => .F32Store(read_memarg(mut r.reader, 2u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x39u8 => .F64Store(read_memarg(mut r.reader, 3u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x3Au8 => .I32Store8(read_memarg(mut r.reader, 0u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x3Bu8 => .I32Store16(read_memarg(mut r.reader, 1u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x3Cu8 => .I64Store8(read_memarg(mut r.reader, 0u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x3Du8 => .I64Store16(read_memarg(mut r.reader, 1u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x3Eu8 => .I64Store32(read_memarg(mut r.reader, 2u8, r.opts.memory64, r.opts.multi_memory)?),
+        0x3Fu8 => .MemorySize(read_mem_index_byte(mut r.reader, r.opts.multi_memory)?),
+        0x40u8 => .MemoryGrow(read_mem_index_byte(mut r.reader, r.opts.multi_memory)?),
+
+        // Constants
+        0x41u8 => .I32Const(r.reader.read_var_i32()?),
+        0x42u8 => .I64Const(r.reader.read_var_i64()?),
+        0x43u8 => .F32Const(r.reader.read_ieee32()?),
+        0x44u8 => .F64Const(r.reader.read_ieee64()?),
+
+        // Comparisons
+        0x45u8 => .I32Eqz,
+        0x46u8 => .I32Eq,
+        0x47u8 => .I32Ne,
+        0x48u8 => .I32LtS,
+        0x49u8 => .I32LtU,
+        0x4Au8 => .I32GtS,
+        0x4Bu8 => .I32GtU,
+        0x4Cu8 => .I32LeS,
+        0x4Du8 => .I32LeU,
+        0x4Eu8 => .I32GeS,
+        0x4Fu8 => .I32GeU,
+        0x50u8 => .I64Eqz,
+        0x51u8 => .I64Eq,
+        0x52u8 => .I64Ne,
+        0x53u8 => .I64LtS,
+        0x54u8 => .I64LtU,
+        0x55u8 => .I64GtS,
+        0x56u8 => .I64GtU,
+        0x57u8 => .I64LeS,
+        0x58u8 => .I64LeU,
+        0x59u8 => .I64GeS,
+        0x5Au8 => .I64GeU,
+        0x5Bu8 => .F32Eq,
+        0x5Cu8 => .F32Ne,
+        0x5Du8 => .F32Lt,
+        0x5Eu8 => .F32Gt,
+        0x5Fu8 => .F32Le,
+        0x60u8 => .F32Ge,
+        0x61u8 => .F64Eq,
+        0x62u8 => .F64Ne,
+        0x63u8 => .F64Lt,
+        0x64u8 => .F64Gt,
+        0x65u8 => .F64Le,
+        0x66u8 => .F64Ge,
+
+        // i32 ALU
+        0x67u8 => .I32Clz,
+        0x68u8 => .I32Ctz,
+        0x69u8 => .I32Popcnt,
+        0x6Au8 => .I32Add,
+        0x6Bu8 => .I32Sub,
+        0x6Cu8 => .I32Mul,
+        0x6Du8 => .I32DivS,
+        0x6Eu8 => .I32DivU,
+        0x6Fu8 => .I32RemS,
+        0x70u8 => .I32RemU,
+        0x71u8 => .I32And,
+        0x72u8 => .I32Or,
+        0x73u8 => .I32Xor,
+        0x74u8 => .I32Shl,
+        0x75u8 => .I32ShrS,
+        0x76u8 => .I32ShrU,
+        0x77u8 => .I32Rotl,
+        0x78u8 => .I32Rotr,
+
+        // i64 ALU
+        0x79u8 => .I64Clz,
+        0x7Au8 => .I64Ctz,
+        0x7Bu8 => .I64Popcnt,
+        0x7Cu8 => .I64Add,
+        0x7Du8 => .I64Sub,
+        0x7Eu8 => .I64Mul,
+        0x7Fu8 => .I64DivS,
+        0x80u8 => .I64DivU,
+        0x81u8 => .I64RemS,
+        0x82u8 => .I64RemU,
+        0x83u8 => .I64And,
+        0x84u8 => .I64Or,
+        0x85u8 => .I64Xor,
+        0x86u8 => .I64Shl,
+        0x87u8 => .I64ShrS,
+        0x88u8 => .I64ShrU,
+        0x89u8 => .I64Rotl,
+        0x8Au8 => .I64Rotr,
+
+        // f32 ALU
+        0x8Bu8 => .F32Abs,
+        0x8Cu8 => .F32Neg,
+        0x8Du8 => .F32Ceil,
+        0x8Eu8 => .F32Floor,
+        0x8Fu8 => .F32Trunc,
+        0x90u8 => .F32Nearest,
+        0x91u8 => .F32Sqrt,
+        0x92u8 => .F32Add,
+        0x93u8 => .F32Sub,
+        0x94u8 => .F32Mul,
+        0x95u8 => .F32Div,
+        0x96u8 => .F32Min,
+        0x97u8 => .F32Max,
+        0x98u8 => .F32Copysign,
+
+        // f64 ALU
+        0x99u8 => .F64Abs,
+        0x9Au8 => .F64Neg,
+        0x9Bu8 => .F64Ceil,
+        0x9Cu8 => .F64Floor,
+        0x9Du8 => .F64Trunc,
+        0x9Eu8 => .F64Nearest,
+        0x9Fu8 => .F64Sqrt,
+        0xA0u8 => .F64Add,
+        0xA1u8 => .F64Sub,
+        0xA2u8 => .F64Mul,
+        0xA3u8 => .F64Div,
+        0xA4u8 => .F64Min,
+        0xA5u8 => .F64Max,
+        0xA6u8 => .F64Copysign,
+
+        // Conversions
+        0xA7u8 => .I32WrapI64,
+        0xA8u8 => .I32TruncF32S,
+        0xA9u8 => .I32TruncF32U,
+        0xAAu8 => .I32TruncF64S,
+        0xABu8 => .I32TruncF64U,
+        0xACu8 => .I64ExtendI32S,
+        0xADu8 => .I64ExtendI32U,
+        0xAEu8 => .I64TruncF32S,
+        0xAFu8 => .I64TruncF32U,
+        0xB0u8 => .I64TruncF64S,
+        0xB1u8 => .I64TruncF64U,
+        0xB2u8 => .F32ConvertI32S,
+        0xB3u8 => .F32ConvertI32U,
+        0xB4u8 => .F32ConvertI64S,
+        0xB5u8 => .F32ConvertI64U,
+        0xB6u8 => .F32DemoteF64,
+        0xB7u8 => .F64ConvertI32S,
+        0xB8u8 => .F64ConvertI32U,
+        0xB9u8 => .F64ConvertI64S,
+        0xBAu8 => .F64ConvertI64U,
+        0xBBu8 => .F64PromoteF32,
+        0xBCu8 => .I32ReinterpretF32,
+        0xBDu8 => .I64ReinterpretF64,
+        0xBEu8 => .F32ReinterpretI32,
+        0xBFu8 => .F64ReinterpretI64,
+
+        // Sign-Extension
+        0xC0u8 => .I32Extend8S,
+        0xC1u8 => .I32Extend16S,
+        0xC2u8 => .I64Extend8S,
+        0xC3u8 => .I64Extend16S,
+        0xC4u8 => .I64Extend32S,
+
+        // Reference Types
+        0xD0u8 => .RefNull(r.reader.read_ref_type()?),
+        0xD1u8 => .RefIsNull,
+        0xD2u8 => .RefFunc(r.reader.read_var_u32()?),
+
+        // Prefixed 0xFC (saturating trunc + bulk memory + bulk table)
+        0xFCu8 => read_0xfc_operator(mut r.reader, op_off, r.opts.multi_memory)?,
+
+        // Prefixed 0xFD (SIMD128)
+        0xFDu8 => read_0xfd_operator(mut r.reader, op_off, r.opts.memory64, r.opts.multi_memory)?,
+
+        _ => fail WasmError.new(.InvalidOpcode, op_off, "illegal WebAssembly opcode"),
+    }
+}
+
+/// Ensure all control frames are closed and no trailing bytes remain in a function body.
+pub fn OperatorReader.finish_body(r: OperatorReader) fails { WasmError } {
+    if !r.frames.is_empty() {
+        fail WasmError.new(.ControlFlowMismatch, r.reader.original_position(), "control frames remain at end of function body")
+    }
+    if !r.reader.eof() {
+        fail WasmError.new(.SectionSizeMismatch, r.reader.original_position(), "unexpected trailing bytes at end of function body")
+    }
+}
+
+/// Decode a complete instruction sequence terminated by its matching outer `End`,
+/// advancing `reader` to immediately after the closing `End`.
+pub fn read_expr_operators(
+    mut reader: BinaryReader,
+    limits: WasmLimits,
+    opts: OperatorOptions,
+) -> ConstExpr fails { WasmError } {
+    let start_off: u64 = reader.original_position()
+    let (ops, consumed): (Vec<Operator>, u64) = {
+        let op_reader: OperatorReader = OperatorReader.with_options(reader, limits, opts)
+        let acc: Vec<Operator> = []
+        while !op_reader.is_finished() {
+            let op: Operator = op_reader.read()?
+            acc.push(move op)
+        }
+        let end_off: u64 = op_reader.original_position()
+        (acc, end_off - start_off)
+    }
+    let _ = reader.read_bytes(consumed)?
+    ConstExpr { ops, range: ByteRange.new(start_off, start_off + consumed) }
+}
+
+/// Decode all operators in a function body slice (must close cleanly at exact EOF).
+pub fn decode_function_operators(
+    reader: BinaryReader,
+    limits: WasmLimits,
+    opts: OperatorOptions,
+) -> Vec<Operator> fails { WasmError } {
+    let op_reader: OperatorReader = OperatorReader.with_options(reader, limits, opts)
+    let ops: Vec<Operator> = []
+    while !op_reader.is_finished() {
+        let op: Operator = op_reader.read()?
+        ops.push(move op)
+    }
+    op_reader.finish_body()?
+    ops
+}

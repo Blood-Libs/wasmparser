@@ -1,0 +1,1327 @@
+/// WebAssembly Text Format (WAT) disassembler (`module_to_wat`, `wasm_to_wat`) built on
+/// `std.text.Builder`, plus module auditing and statistics (`summarize_module`, `summarize_bytes`).
+namespace wasmparser
+
+priv fn push_indent(mut b: std.text.Builder, depth: u64) {
+    for _ in 0..depth {
+        b.push_str("  ")
+    }
+}
+
+priv fn push_wat_escaped_bytes(mut b: std.text.Builder, raw: [u8]) {
+    b.push_byte('"')
+    for i in 0..raw.len {
+        let ch: u8 = raw[i]
+        match ch {
+            0x22u8 => b.push_str("\\\""),
+            0x5Cu8 => b.push_str("\\\\"),
+            0x09u8 => b.push_str("\\t"),
+            0x0Au8 => b.push_str("\\n"),
+            0x0Du8 => b.push_str("\\r"),
+            _ => {
+                if ch >= 0x20u8 && ch <= 0x7Eu8 {
+                    b.push_byte(ch)
+                } else {
+                    b.push_byte('\\')
+                    b.push_hex(ch.to_u64(), 2u64, .Lower)
+                }
+            }
+        }
+    }
+    b.push_byte('"')
+}
+
+priv fn push_wat_string(mut b: std.text.Builder, s: str) {
+    let raw: Vec<u8> = std.bytes.of_str(s)
+    push_wat_escaped_bytes(mut b, raw.view_of())
+}
+
+/// Check whether `name` can be printed as a bare WAT `$id` identifier.
+priv fn is_valid_wat_id(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let c: u8 = name.byte(i)
+        let ok: bool = (c >= 'a' && c <= 'z')
+            || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9')
+            || c == '_'
+            || c == '.'
+            || c == '-'
+            || c == '$'
+            || c == '/'
+            || c == ':'
+            || c == '@'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn lookup_name(entries: [NameEntry], idx: u32) -> Option<str> {
+    for e in entries {
+        if e.index == idx {
+            return .Some(e.name.clone())
+        }
+    }
+    .None
+}
+
+priv fn lookup_local_name(m: Module, func_idx: u32, local_idx: u32) -> Option<str> {
+    let .Some(ns) = m.names else { return .None }
+    for entry in ns.local_names {
+        if entry.index == func_idx {
+            return lookup_name(entry.names.view_of(), local_idx)
+        }
+    }
+    .None
+}
+
+priv fn lookup_func_name(m: Module, func_idx: u32) -> Option<str> {
+    let .Some(ns) = m.names else { return .None }
+    lookup_name(ns.function_names.view_of(), func_idx)
+}
+
+priv fn push_optional_id(mut b: std.text.Builder, maybe_name: Option<str>, fallback_idx: u32) {
+    match maybe_name {
+        .Some(name) if is_valid_wat_id(name) => {
+            b.push_str(" $")
+            b.push_str(name)
+        }
+        _ => {
+            b.push_str(" (;")
+            b.push_u64(fallback_idx.to_u64())
+            b.push_str(";)")
+        }
+    }
+}
+
+priv fn push_limits(mut b: std.text.Builder, lim: Limits) {
+    if lim.memory64 {
+        b.push_str(" i64")
+    }
+    b.push_byte(' ')
+    b.push_u64(lim.min)
+    if lim.max is .Some(mx) {
+        b.push_byte(' ')
+        b.push_u64(mx)
+    }
+    if lim.shared {
+        b.push_str(" shared")
+    }
+}
+
+priv fn push_func_type_body(mut b: std.text.Builder, ft: FuncType) {
+    if !ft.params.is_empty() {
+        b.push_str(" (param")
+        for p in ft.params {
+            b.push_byte(' ')
+            b.push_str(p.wat_name())
+        }
+        b.push_byte(')')
+    }
+    if !ft.results.is_empty() {
+        b.push_str(" (result")
+        for r in ft.results {
+            b.push_byte(' ')
+            b.push_str(r.wat_name())
+        }
+        b.push_byte(')')
+    }
+}
+
+priv fn push_block_type(mut b: std.text.Builder, bt: BlockType) {
+    match bt {
+        .Empty => {}
+        .Value(vt) => {
+            b.push_str(" (result ")
+            b.push_str(vt.wat_name())
+            b.push_byte(')')
+        }
+        .FuncType(idx) => {
+            b.push_str(" (type ")
+            b.push_u64(idx.to_u64())
+            b.push_byte(')')
+        }
+    }
+}
+
+priv fn push_memarg(mut b: std.text.Builder, ma: MemArg) {
+    if ma.memory != 0u32 {
+        b.push_byte(' ')
+        b.push_u64(ma.memory.to_u64())
+    }
+    if ma.offset != 0u64 {
+        b.push_str(" offset=")
+        b.push_u64(ma.offset)
+    }
+    if ma.align != ma.max_align {
+        b.push_str(" align=")
+        if ma.align < 63u8 {
+            b.push_u64(1u64 << ma.align.to_u64())
+        } else {
+            b.push_u64(ma.align.to_u64())
+        }
+    }
+}
+
+priv fn push_f32_wat(mut b: std.text.Builder, v: Ieee32) {
+    let bits: u32 = v.bits
+    let sign: bool = (bits & 0x8000_0000u32) != 0u32
+    let exp: u32 = (bits >> 23u32) & 0xFFu32
+    let mant: u32 = bits & 0x007F_FFFFu32
+    if exp == 0xFFu32 {
+        if mant == 0u32 {
+            if sign { b.push_str("-inf") } else { b.push_str("inf") }
+        } else {
+            if sign { b.push_byte('-') }
+            if mant == 0x0040_0000u32 {
+                b.push_str("nan")
+            } else {
+                b.push_str("nan:0x")
+                b.push_hex(mant.to_u64(), 0u64, .Lower)
+            }
+        }
+        return
+    }
+    if bits == 0x8000_0000u32 {
+        b.push_str("-0.0")
+        return
+    }
+    let tmp: str = ""
+    std.text.push_f32_shortest(mut tmp, v.to_f32())
+    b.push_str(tmp)
+}
+
+priv fn push_f64_wat(mut b: std.text.Builder, v: Ieee64) {
+    let bits: u64 = v.bits
+    let sign: bool = (bits & 0x8000_0000_0000_0000u64) != 0u64
+    let exp: u64 = (bits >> 52u64) & 0x7FFu64
+    let mant: u64 = bits & 0x000F_FFFF_FFFF_FFFFu64
+    if exp == 0x7FFu64 {
+        if mant == 0u64 {
+            if sign { b.push_str("-inf") } else { b.push_str("inf") }
+        } else {
+            if sign { b.push_byte('-') }
+            if mant == 0x0008_0000_0000_0000u64 {
+                b.push_str("nan")
+            } else {
+                b.push_str("nan:0x")
+                b.push_hex(mant, 0u64, .Lower)
+            }
+        }
+        return
+    }
+    if bits == 0x8000_0000_0000_0000u64 {
+        b.push_str("-0.0")
+        return
+    }
+    let tmp: str = ""
+    std.text.push_f64_shortest_compact(mut tmp, v.to_f64())
+    b.push_str(tmp)
+}
+
+/// Format a single `Operator` into `b` without leading indentation or trailing newline.
+pub fn format_operator(mut b: std.text.Builder, op: Operator) {
+    match op {
+        // Control
+        .Unreachable => b.push_str("unreachable"),
+        .Nop => b.push_str("nop"),
+        .Block(bt) => {
+            b.push_str("block")
+            push_block_type(mut b, bt)
+        }
+        .Loop(bt) => {
+            b.push_str("loop")
+            push_block_type(mut b, bt)
+        }
+        .If(bt) => {
+            b.push_str("if")
+            push_block_type(mut b, bt)
+        }
+        .Else => b.push_str("else"),
+        .End => b.push_str("end"),
+        .Br(d) => {
+            b.push_str("br ")
+            b.push_u64(d.to_u64())
+        }
+        .BrIf(d) => {
+            b.push_str("br_if ")
+            b.push_u64(d.to_u64())
+        }
+        .BrTable(bt) => {
+            b.push_str("br_table")
+            for t in bt.targets {
+                b.push_byte(' ')
+                b.push_u64(t.to_u64())
+            }
+            b.push_byte(' ')
+            b.push_u64(bt.default_target.to_u64())
+        }
+        .Return => b.push_str("return"),
+        .Call(idx) => {
+            b.push_str("call ")
+            b.push_u64(idx.to_u64())
+        }
+        .CallIndirect { type_index, table_index } => {
+            b.push_str("call_indirect")
+            if table_index != 0u32 {
+                b.push_byte(' ')
+                b.push_u64(table_index.to_u64())
+            }
+            b.push_str(" (type ")
+            b.push_u64(type_index.to_u64())
+            b.push_byte(')')
+        }
+
+        // Parametric
+        .Drop => b.push_str("drop"),
+        .Select => b.push_str("select"),
+        .TypedSelect(tys) => {
+            b.push_str("select")
+            for t in tys {
+                b.push_str(" (result ")
+                b.push_str(t.wat_name())
+                b.push_byte(')')
+            }
+        }
+
+        // Variable
+        .LocalGet(i) => {
+            b.push_str("local.get ")
+            b.push_u64(i.to_u64())
+        }
+        .LocalSet(i) => {
+            b.push_str("local.set ")
+            b.push_u64(i.to_u64())
+        }
+        .LocalTee(i) => {
+            b.push_str("local.tee ")
+            b.push_u64(i.to_u64())
+        }
+        .GlobalGet(i) => {
+            b.push_str("global.get ")
+            b.push_u64(i.to_u64())
+        }
+        .GlobalSet(i) => {
+            b.push_str("global.set ")
+            b.push_u64(i.to_u64())
+        }
+
+        // Table
+        .TableGet(i) => {
+            b.push_str("table.get ")
+            b.push_u64(i.to_u64())
+        }
+        .TableSet(i) => {
+            b.push_str("table.set ")
+            b.push_u64(i.to_u64())
+        }
+
+        // Memory
+        .I32Load(ma) => {
+            b.push_str("i32.load")
+            push_memarg(mut b, ma)
+        }
+        .I64Load(ma) => {
+            b.push_str("i64.load")
+            push_memarg(mut b, ma)
+        }
+        .F32Load(ma) => {
+            b.push_str("f32.load")
+            push_memarg(mut b, ma)
+        }
+        .F64Load(ma) => {
+            b.push_str("f64.load")
+            push_memarg(mut b, ma)
+        }
+        .I32Load8S(ma) => {
+            b.push_str("i32.load8_s")
+            push_memarg(mut b, ma)
+        }
+        .I32Load8U(ma) => {
+            b.push_str("i32.load8_u")
+            push_memarg(mut b, ma)
+        }
+        .I32Load16S(ma) => {
+            b.push_str("i32.load16_s")
+            push_memarg(mut b, ma)
+        }
+        .I32Load16U(ma) => {
+            b.push_str("i32.load16_u")
+            push_memarg(mut b, ma)
+        }
+        .I64Load8S(ma) => {
+            b.push_str("i64.load8_s")
+            push_memarg(mut b, ma)
+        }
+        .I64Load8U(ma) => {
+            b.push_str("i64.load8_u")
+            push_memarg(mut b, ma)
+        }
+        .I64Load16S(ma) => {
+            b.push_str("i64.load16_s")
+            push_memarg(mut b, ma)
+        }
+        .I64Load16U(ma) => {
+            b.push_str("i64.load16_u")
+            push_memarg(mut b, ma)
+        }
+        .I64Load32S(ma) => {
+            b.push_str("i64.load32_s")
+            push_memarg(mut b, ma)
+        }
+        .I64Load32U(ma) => {
+            b.push_str("i64.load32_u")
+            push_memarg(mut b, ma)
+        }
+        .I32Store(ma) => {
+            b.push_str("i32.store")
+            push_memarg(mut b, ma)
+        }
+        .I64Store(ma) => {
+            b.push_str("i64.store")
+            push_memarg(mut b, ma)
+        }
+        .F32Store(ma) => {
+            b.push_str("f32.store")
+            push_memarg(mut b, ma)
+        }
+        .F64Store(ma) => {
+            b.push_str("f64.store")
+            push_memarg(mut b, ma)
+        }
+        .I32Store8(ma) => {
+            b.push_str("i32.store8")
+            push_memarg(mut b, ma)
+        }
+        .I32Store16(ma) => {
+            b.push_str("i32.store16")
+            push_memarg(mut b, ma)
+        }
+        .I64Store8(ma) => {
+            b.push_str("i64.store8")
+            push_memarg(mut b, ma)
+        }
+        .I64Store16(ma) => {
+            b.push_str("i64.store16")
+            push_memarg(mut b, ma)
+        }
+        .I64Store32(ma) => {
+            b.push_str("i64.store32")
+            push_memarg(mut b, ma)
+        }
+        .MemorySize(m) => {
+            b.push_str("memory.size")
+            if m != 0u32 {
+                b.push_byte(' ')
+                b.push_u64(m.to_u64())
+            }
+        }
+        .MemoryGrow(m) => {
+            b.push_str("memory.grow")
+            if m != 0u32 {
+                b.push_byte(' ')
+                b.push_u64(m.to_u64())
+            }
+        }
+
+        // Constants
+        .I32Const(v) => {
+            b.push_str("i32.const ")
+            b.push_i64(v.to_i64())
+        }
+        .I64Const(v) => {
+            b.push_str("i64.const ")
+            b.push_i64(v)
+        }
+        .F32Const(v) => {
+            b.push_str("f32.const ")
+            push_f32_wat(mut b, v)
+        }
+        .F64Const(v) => {
+            b.push_str("f64.const ")
+            push_f64_wat(mut b, v)
+        }
+
+        // Numeric Comparisons
+        .I32Eqz => b.push_str("i32.eqz"),
+        .I32Eq => b.push_str("i32.eq"),
+        .I32Ne => b.push_str("i32.ne"),
+        .I32LtS => b.push_str("i32.lt_s"),
+        .I32LtU => b.push_str("i32.lt_u"),
+        .I32GtS => b.push_str("i32.gt_s"),
+        .I32GtU => b.push_str("i32.gt_u"),
+        .I32LeS => b.push_str("i32.le_s"),
+        .I32LeU => b.push_str("i32.le_u"),
+        .I32GeS => b.push_str("i32.ge_s"),
+        .I32GeU => b.push_str("i32.ge_u"),
+        .I64Eqz => b.push_str("i64.eqz"),
+        .I64Eq => b.push_str("i64.eq"),
+        .I64Ne => b.push_str("i64.ne"),
+        .I64LtS => b.push_str("i64.lt_s"),
+        .I64LtU => b.push_str("i64.lt_u"),
+        .I64GtS => b.push_str("i64.gt_s"),
+        .I64GtU => b.push_str("i64.gt_u"),
+        .I64LeS => b.push_str("i64.le_s"),
+        .I64LeU => b.push_str("i64.le_u"),
+        .I64GeS => b.push_str("i64.ge_s"),
+        .I64GeU => b.push_str("i64.ge_u"),
+        .F32Eq => b.push_str("f32.eq"),
+        .F32Ne => b.push_str("f32.ne"),
+        .F32Lt => b.push_str("f32.lt"),
+        .F32Gt => b.push_str("f32.gt"),
+        .F32Le => b.push_str("f32.le"),
+        .F32Ge => b.push_str("f32.ge"),
+        .F64Eq => b.push_str("f64.eq"),
+        .F64Ne => b.push_str("f64.ne"),
+        .F64Lt => b.push_str("f64.lt"),
+        .F64Gt => b.push_str("f64.gt"),
+        .F64Le => b.push_str("f64.le"),
+        .F64Ge => b.push_str("f64.ge"),
+
+        // i32 ALU
+        .I32Clz => b.push_str("i32.clz"),
+        .I32Ctz => b.push_str("i32.ctz"),
+        .I32Popcnt => b.push_str("i32.popcnt"),
+        .I32Add => b.push_str("i32.add"),
+        .I32Sub => b.push_str("i32.sub"),
+        .I32Mul => b.push_str("i32.mul"),
+        .I32DivS => b.push_str("i32.div_s"),
+        .I32DivU => b.push_str("i32.div_u"),
+        .I32RemS => b.push_str("i32.rem_s"),
+        .I32RemU => b.push_str("i32.rem_u"),
+        .I32And => b.push_str("i32.and"),
+        .I32Or => b.push_str("i32.or"),
+        .I32Xor => b.push_str("i32.xor"),
+        .I32Shl => b.push_str("i32.shl"),
+        .I32ShrS => b.push_str("i32.shr_s"),
+        .I32ShrU => b.push_str("i32.shr_u"),
+        .I32Rotl => b.push_str("i32.rotl"),
+        .I32Rotr => b.push_str("i32.rotr"),
+
+        // i64 ALU
+        .I64Clz => b.push_str("i64.clz"),
+        .I64Ctz => b.push_str("i64.ctz"),
+        .I64Popcnt => b.push_str("i64.popcnt"),
+        .I64Add => b.push_str("i64.add"),
+        .I64Sub => b.push_str("i64.sub"),
+        .I64Mul => b.push_str("i64.mul"),
+        .I64DivS => b.push_str("i64.div_s"),
+        .I64DivU => b.push_str("i64.div_u"),
+        .I64RemS => b.push_str("i64.rem_s"),
+        .I64RemU => b.push_str("i64.rem_u"),
+        .I64And => b.push_str("i64.and"),
+        .I64Or => b.push_str("i64.or"),
+        .I64Xor => b.push_str("i64.xor"),
+        .I64Shl => b.push_str("i64.shl"),
+        .I64ShrS => b.push_str("i64.shr_s"),
+        .I64ShrU => b.push_str("i64.shr_u"),
+        .I64Rotl => b.push_str("i64.rotl"),
+        .I64Rotr => b.push_str("i64.rotr"),
+
+        // f32 ALU
+        .F32Abs => b.push_str("f32.abs"),
+        .F32Neg => b.push_str("f32.neg"),
+        .F32Ceil => b.push_str("f32.ceil"),
+        .F32Floor => b.push_str("f32.floor"),
+        .F32Trunc => b.push_str("f32.trunc"),
+        .F32Nearest => b.push_str("f32.nearest"),
+        .F32Sqrt => b.push_str("f32.sqrt"),
+        .F32Add => b.push_str("f32.add"),
+        .F32Sub => b.push_str("f32.sub"),
+        .F32Mul => b.push_str("f32.mul"),
+        .F32Div => b.push_str("f32.div"),
+        .F32Min => b.push_str("f32.min"),
+        .F32Max => b.push_str("f32.max"),
+        .F32Copysign => b.push_str("f32.copysign"),
+
+        // f64 ALU
+        .F64Abs => b.push_str("f64.abs"),
+        .F64Neg => b.push_str("f64.neg"),
+        .F64Ceil => b.push_str("f64.ceil"),
+        .F64Floor => b.push_str("f64.floor"),
+        .F64Trunc => b.push_str("f64.trunc"),
+        .F64Nearest => b.push_str("f64.nearest"),
+        .F64Sqrt => b.push_str("f64.sqrt"),
+        .F64Add => b.push_str("f64.add"),
+        .F64Sub => b.push_str("f64.sub"),
+        .F64Mul => b.push_str("f64.mul"),
+        .F64Div => b.push_str("f64.div"),
+        .F64Min => b.push_str("f64.min"),
+        .F64Max => b.push_str("f64.max"),
+        .F64Copysign => b.push_str("f64.copysign"),
+
+        // Conversions
+        .I32WrapI64 => b.push_str("i32.wrap_i64"),
+        .I32TruncF32S => b.push_str("i32.trunc_f32_s"),
+        .I32TruncF32U => b.push_str("i32.trunc_f32_u"),
+        .I32TruncF64S => b.push_str("i32.trunc_f64_s"),
+        .I32TruncF64U => b.push_str("i32.trunc_f64_u"),
+        .I64ExtendI32S => b.push_str("i64.extend_i32_s"),
+        .I64ExtendI32U => b.push_str("i64.extend_i32_u"),
+        .I64TruncF32S => b.push_str("i64.trunc_f32_s"),
+        .I64TruncF32U => b.push_str("i64.trunc_f32_u"),
+        .I64TruncF64S => b.push_str("i64.trunc_f64_s"),
+        .I64TruncF64U => b.push_str("i64.trunc_f64_u"),
+        .F32ConvertI32S => b.push_str("f32.convert_i32_s"),
+        .F32ConvertI32U => b.push_str("f32.convert_i32_u"),
+        .F32ConvertI64S => b.push_str("f32.convert_i64_s"),
+        .F32ConvertI64U => b.push_str("f32.convert_i64_u"),
+        .F32DemoteF64 => b.push_str("f32.demote_f64"),
+        .F64ConvertI32S => b.push_str("f64.convert_i32_s"),
+        .F64ConvertI32U => b.push_str("f64.convert_i32_u"),
+        .F64ConvertI64S => b.push_str("f64.convert_i64_s"),
+        .F64ConvertI64U => b.push_str("f64.convert_i64_u"),
+        .F64PromoteF32 => b.push_str("f64.promote_f32"),
+        .I32ReinterpretF32 => b.push_str("i32.reinterpret_f32"),
+        .I64ReinterpretF64 => b.push_str("i64.reinterpret_f64"),
+        .F32ReinterpretI32 => b.push_str("f32.reinterpret_i32"),
+        .F64ReinterpretI64 => b.push_str("f64.reinterpret_i64"),
+
+        // Sign-Extension
+        .I32Extend8S => b.push_str("i32.extend8_s"),
+        .I32Extend16S => b.push_str("i32.extend16_s"),
+        .I64Extend8S => b.push_str("i64.extend8_s"),
+        .I64Extend16S => b.push_str("i64.extend16_s"),
+        .I64Extend32S => b.push_str("i64.extend32_s"),
+
+        // Reference Types
+        .RefNull(r) => {
+            b.push_str("ref.null ")
+            b.push_str(r.heap_wat_name())
+        }
+        .RefIsNull => b.push_str("ref.is_null"),
+        .RefFunc(idx) => {
+            b.push_str("ref.func ")
+            b.push_u64(idx.to_u64())
+        }
+
+        // Prefixed 0xFC
+        .I32TruncSatF32S => b.push_str("i32.trunc_sat_f32_s"),
+        .I32TruncSatF32U => b.push_str("i32.trunc_sat_f32_u"),
+        .I32TruncSatF64S => b.push_str("i32.trunc_sat_f64_s"),
+        .I32TruncSatF64U => b.push_str("i32.trunc_sat_f64_u"),
+        .I64TruncSatF32S => b.push_str("i64.trunc_sat_f32_s"),
+        .I64TruncSatF32U => b.push_str("i64.trunc_sat_f32_u"),
+        .I64TruncSatF64S => b.push_str("i64.trunc_sat_f64_s"),
+        .I64TruncSatF64U => b.push_str("i64.trunc_sat_f64_u"),
+        .MemoryInit { data_index, mem } => {
+            b.push_str("memory.init ")
+            if mem != 0u32 {
+                b.push_u64(mem.to_u64())
+                b.push_byte(' ')
+            }
+            b.push_u64(data_index.to_u64())
+        }
+        .DataDrop(i) => {
+            b.push_str("data.drop ")
+            b.push_u64(i.to_u64())
+        }
+        .MemoryCopy { dst_mem, src_mem } => {
+            b.push_str("memory.copy")
+            if dst_mem != 0u32 || src_mem != 0u32 {
+                b.push_byte(' ')
+                b.push_u64(dst_mem.to_u64())
+                b.push_byte(' ')
+                b.push_u64(src_mem.to_u64())
+            }
+        }
+        .MemoryFill(m) => {
+            b.push_str("memory.fill")
+            if m != 0u32 {
+                b.push_byte(' ')
+                b.push_u64(m.to_u64())
+            }
+        }
+        .TableInit { elem_index, table } => {
+            b.push_str("table.init ")
+            if table != 0u32 {
+                b.push_u64(table.to_u64())
+                b.push_byte(' ')
+            }
+            b.push_u64(elem_index.to_u64())
+        }
+        .ElemDrop(i) => {
+            b.push_str("elem.drop ")
+            b.push_u64(i.to_u64())
+        }
+        .TableCopy { dst_table, src_table } => {
+            b.push_str("table.copy ")
+            b.push_u64(dst_table.to_u64())
+            b.push_byte(' ')
+            b.push_u64(src_table.to_u64())
+        }
+        .TableGrow(t) => {
+            b.push_str("table.grow ")
+            b.push_u64(t.to_u64())
+        }
+        .TableSize(t) => {
+            b.push_str("table.size ")
+            b.push_u64(t.to_u64())
+        }
+        .TableFill(t) => {
+            b.push_str("table.fill ")
+            b.push_u64(t.to_u64())
+        }
+
+        // Prefixed 0xFD SIMD128
+        .V128Load(ma) => {
+            b.push_str("v128.load")
+            push_memarg(mut b, ma)
+        }
+        .V128Load8x8S(ma) => {
+            b.push_str("v128.load8x8_s")
+            push_memarg(mut b, ma)
+        }
+        .V128Load8x8U(ma) => {
+            b.push_str("v128.load8x8_u")
+            push_memarg(mut b, ma)
+        }
+        .V128Load16x4S(ma) => {
+            b.push_str("v128.load16x4_s")
+            push_memarg(mut b, ma)
+        }
+        .V128Load16x4U(ma) => {
+            b.push_str("v128.load16x4_u")
+            push_memarg(mut b, ma)
+        }
+        .V128Load32x2S(ma) => {
+            b.push_str("v128.load32x2_s")
+            push_memarg(mut b, ma)
+        }
+        .V128Load32x2U(ma) => {
+            b.push_str("v128.load32x2_u")
+            push_memarg(mut b, ma)
+        }
+        .V128Load8Splat(ma) => {
+            b.push_str("v128.load8_splat")
+            push_memarg(mut b, ma)
+        }
+        .V128Load16Splat(ma) => {
+            b.push_str("v128.load16_splat")
+            push_memarg(mut b, ma)
+        }
+        .V128Load32Splat(ma) => {
+            b.push_str("v128.load32_splat")
+            push_memarg(mut b, ma)
+        }
+        .V128Load64Splat(ma) => {
+            b.push_str("v128.load64_splat")
+            push_memarg(mut b, ma)
+        }
+        .V128Load32Zero(ma) => {
+            b.push_str("v128.load32_zero")
+            push_memarg(mut b, ma)
+        }
+        .V128Load64Zero(ma) => {
+            b.push_str("v128.load64_zero")
+            push_memarg(mut b, ma)
+        }
+        .V128Store(ma) => {
+            b.push_str("v128.store")
+            push_memarg(mut b, ma)
+        }
+        .V128Load8Lane { memarg, lane } => {
+            b.push_str("v128.load8_lane")
+            push_memarg(mut b, memarg)
+            b.push_byte(' ')
+            b.push_u64(lane.to_u64())
+        }
+        .V128Load16Lane { memarg, lane } => {
+            b.push_str("v128.load16_lane")
+            push_memarg(mut b, memarg)
+            b.push_byte(' ')
+            b.push_u64(lane.to_u64())
+        }
+        .V128Load32Lane { memarg, lane } => {
+            b.push_str("v128.load32_lane")
+            push_memarg(mut b, memarg)
+            b.push_byte(' ')
+            b.push_u64(lane.to_u64())
+        }
+        .V128Load64Lane { memarg, lane } => {
+            b.push_str("v128.load64_lane")
+            push_memarg(mut b, memarg)
+            b.push_byte(' ')
+            b.push_u64(lane.to_u64())
+        }
+        .V128Store8Lane { memarg, lane } => {
+            b.push_str("v128.store8_lane")
+            push_memarg(mut b, memarg)
+            b.push_byte(' ')
+            b.push_u64(lane.to_u64())
+        }
+        .V128Store16Lane { memarg, lane } => {
+            b.push_str("v128.store16_lane")
+            push_memarg(mut b, memarg)
+            b.push_byte(' ')
+            b.push_u64(lane.to_u64())
+        }
+        .V128Store32Lane { memarg, lane } => {
+            b.push_str("v128.store32_lane")
+            push_memarg(mut b, memarg)
+            b.push_byte(' ')
+            b.push_u64(lane.to_u64())
+        }
+        .V128Store64Lane { memarg, lane } => {
+            b.push_str("v128.store64_lane")
+            push_memarg(mut b, memarg)
+            b.push_byte(' ')
+            b.push_u64(lane.to_u64())
+        }
+        .V128Const(v) => {
+            b.push_str("v128.const i8x16")
+            for byte in v.bytes {
+                b.push_str(" 0x")
+                b.push_hex(byte.to_u64(), 2u64, .Lower)
+            }
+        }
+        .I8x16Shuffle(lanes) => {
+            b.push_str("i8x16.shuffle")
+            for l in lanes {
+                b.push_byte(' ')
+                b.push_u64(l.to_u64())
+            }
+        }
+        .I8x16ExtractLaneS(l) => {
+            b.push_str("i8x16.extract_lane_s ")
+            b.push_u64(l.to_u64())
+        }
+        .I8x16ExtractLaneU(l) => {
+            b.push_str("i8x16.extract_lane_u ")
+            b.push_u64(l.to_u64())
+        }
+        .I8x16ReplaceLane(l) => {
+            b.push_str("i8x16.replace_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .I16x8ExtractLaneS(l) => {
+            b.push_str("i16x8.extract_lane_s ")
+            b.push_u64(l.to_u64())
+        }
+        .I16x8ExtractLaneU(l) => {
+            b.push_str("i16x8.extract_lane_u ")
+            b.push_u64(l.to_u64())
+        }
+        .I16x8ReplaceLane(l) => {
+            b.push_str("i16x8.replace_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .I32x4ExtractLane(l) => {
+            b.push_str("i32x4.extract_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .I32x4ReplaceLane(l) => {
+            b.push_str("i32x4.replace_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .I64x2ExtractLane(l) => {
+            b.push_str("i64x2.extract_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .I64x2ReplaceLane(l) => {
+            b.push_str("i64x2.replace_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .F32x4ExtractLane(l) => {
+            b.push_str("f32x4.extract_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .F32x4ReplaceLane(l) => {
+            b.push_str("f32x4.replace_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .F64x2ExtractLane(l) => {
+            b.push_str("f64x2.extract_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .F64x2ReplaceLane(l) => {
+            b.push_str("f64x2.replace_lane ")
+            b.push_u64(l.to_u64())
+        }
+        .Simd(sop) => b.push_str(sop.wat_name()),
+    }
+}
+
+priv fn push_const_expr_inline(mut b: std.text.Builder, expr: ConstExpr) {
+    let first: bool = true
+    for op in expr.ops {
+        if op is .End {
+            break
+        }
+        if !first {
+            b.push_byte(' ')
+        }
+        first = false
+        b.push_byte('(')
+        format_operator(mut b, op)
+        b.push_byte(')')
+    }
+}
+
+/// Disassemble a decoded `Module` into readable WebAssembly Text Format (WAT).
+pub fn module_to_wat(m: Module) -> str {
+    let b: std.text.Builder = std.text.Builder.with_capacity(1024u64)
+    b.push_str("(module")
+    if m.names is .Some(ns) {
+        if ns.module_name is .Some(mname) {
+            if is_valid_wat_id(mname) {
+                b.push_str(" $")
+                b.push_str(mname)
+            }
+        }
+    }
+
+    let has_items: bool = !m.types.is_empty()
+        || !m.imports.is_empty()
+        || !m.functions.is_empty()
+        || !m.tables.is_empty()
+        || !m.memories.is_empty()
+        || !m.globals.is_empty()
+        || !m.exports.is_empty()
+        || m.start.is_some()
+        || !m.elements.is_empty()
+        || !m.datas.is_empty()
+
+    if !has_items {
+        b.push_byte(')')
+        return b.finish()
+    }
+    b.push_byte('\n')
+
+    // 1. Types
+    let ty_i: u32 = 0u32
+    for ft in m.types {
+        push_indent(mut b, 1u64)
+        b.push_str("(type (;")
+        b.push_u64(ty_i.to_u64())
+        b.push_str(";) (func")
+        push_func_type_body(mut b, ft)
+        b.push_str("))\n")
+        ty_i += 1u32
+    }
+
+    // 2. Imports
+    let imp_func_idx: u32 = 0u32
+    let imp_table_idx: u32 = 0u32
+    let imp_mem_idx: u32 = 0u32
+    let imp_glob_idx: u32 = 0u32
+    for imp in m.imports {
+        push_indent(mut b, 1u64)
+        b.push_str("(import ")
+        push_wat_string(mut b, imp.module)
+        b.push_byte(' ')
+        push_wat_string(mut b, imp.name)
+        match imp.kind {
+            .Func(type_idx) => {
+                b.push_str(" (func")
+                push_optional_id(mut b, lookup_func_name(m, imp_func_idx), imp_func_idx)
+                b.push_str(" (type ")
+                b.push_u64(type_idx.to_u64())
+                b.push_str(")))\n")
+                imp_func_idx += 1u32
+            }
+            .Table(tt) => {
+                b.push_str(" (table (;")
+                b.push_u64(imp_table_idx.to_u64())
+                b.push_str(";)")
+                push_limits(mut b, tt.limits)
+                b.push_byte(' ')
+                b.push_str(tt.element_type.wat_name())
+                b.push_str("))\n")
+                imp_table_idx += 1u32
+            }
+            .Memory(mt) => {
+                b.push_str(" (memory (;")
+                b.push_u64(imp_mem_idx.to_u64())
+                b.push_str(";)")
+                push_limits(mut b, mt.limits)
+                b.push_str("))\n")
+                imp_mem_idx += 1u32
+            }
+            .Global(gt) => {
+                b.push_str(" (global (;")
+                b.push_u64(imp_glob_idx.to_u64())
+                b.push_str(";) ")
+                if gt.mutable {
+                    b.push_str("(mut ")
+                    b.push_str(gt.content_type.wat_name())
+                    b.push_byte(')')
+                } else {
+                    b.push_str(gt.content_type.wat_name())
+                }
+                b.push_str("))\n")
+                imp_glob_idx += 1u32
+            }
+        }
+    }
+
+    // 3. Defined Functions (combining Function + Code sections)
+    let def_i: u64 = 0u64
+    for body in m.codes {
+        let func_idx: u32 = imp_func_idx + def_i.to_u32()
+        let ty_idx: u32 = if def_i < m.functions.len() { m.functions[def_i] } else { 0u32 }
+        push_indent(mut b, 1u64)
+        b.push_str("(func")
+        push_optional_id(mut b, lookup_func_name(m, func_idx), func_idx)
+        b.push_str(" (type ")
+        b.push_u64(ty_idx.to_u64())
+        b.push_byte(')')
+
+        let param_count: u32 = 0u32
+        if ty_idx.to_u64() < m.types.len() {
+            let ft: FuncType = m.types[ty_idx.to_u64()].clone()
+            let p_i: u32 = 0u32
+            for pt in ft.params {
+                b.push_str(" (param")
+                if lookup_local_name(m, func_idx, p_i) is .Some(pname) {
+                    if is_valid_wat_id(pname) {
+                        b.push_str(" $")
+                        b.push_str(pname)
+                    }
+                }
+                b.push_byte(' ')
+                b.push_str(pt.wat_name())
+                b.push_byte(')')
+                p_i += 1u32
+            }
+            param_count = p_i
+            if !ft.results.is_empty() {
+                b.push_str(" (result")
+                for rt in ft.results {
+                    b.push_byte(' ')
+                    b.push_str(rt.wat_name())
+                }
+                b.push_byte(')')
+            }
+        }
+
+        let has_body_lines: bool = !body.locals.is_empty() || body.operators.len() > 1u64
+        if !has_body_lines {
+            b.push_str(")\n")
+            def_i += 1u64
+            continue
+        }
+        b.push_byte('\n')
+
+        // Locals
+        let local_idx: u32 = param_count
+        for ldecl in body.locals {
+            for _ in 0..ldecl.count.to_u64() {
+                push_indent(mut b, 2u64)
+                b.push_str("(local")
+                if lookup_local_name(m, func_idx, local_idx) is .Some(lname) {
+                    if is_valid_wat_id(lname) {
+                        b.push_str(" $")
+                        b.push_str(lname)
+                    }
+                }
+                b.push_byte(' ')
+                b.push_str(ldecl.ty.wat_name())
+                b.push_str(")\n")
+                local_idx += 1u32
+            }
+        }
+
+        // Instructions (suppress the final outer function `end`)
+        let indent: u64 = 2u64
+        let op_count: u64 = body.operators.len()
+        let op_i: u64 = 0u64
+        for op in body.operators {
+            let is_last: bool = op_i + 1u64 == op_count
+            if is_last && op is .End {
+                break
+            }
+            match op {
+                .Else => {
+                    let d: u64 = if indent > 2u64 { indent - 1u64 } else { 2u64 }
+                    push_indent(mut b, d)
+                    b.push_str("else\n")
+                }
+                .End => {
+                    if indent > 2u64 {
+                        indent -= 1u64
+                    }
+                    push_indent(mut b, indent)
+                    b.push_str("end\n")
+                }
+                .Block(_) | .Loop(_) | .If(_) => {
+                    push_indent(mut b, indent)
+                    format_operator(mut b, op)
+                    b.push_byte('\n')
+                    indent += 1u64
+                }
+                _ => {
+                    push_indent(mut b, indent)
+                    format_operator(mut b, op)
+                    b.push_byte('\n')
+                }
+            }
+            op_i += 1u64
+        }
+
+        push_indent(mut b, 1u64)
+        b.push_str(")\n")
+        def_i += 1u64
+    }
+
+    // 4. Tables
+    let tbl_i: u32 = imp_table_idx
+    for tt in m.tables {
+        push_indent(mut b, 1u64)
+        b.push_str("(table (;")
+        b.push_u64(tbl_i.to_u64())
+        b.push_str(";)")
+        push_limits(mut b, tt.limits)
+        b.push_byte(' ')
+        b.push_str(tt.element_type.wat_name())
+        b.push_str(")\n")
+        tbl_i += 1u32
+    }
+
+    // 5. Memories
+    let mem_i: u32 = imp_mem_idx
+    for mt in m.memories {
+        push_indent(mut b, 1u64)
+        b.push_str("(memory (;")
+        b.push_u64(mem_i.to_u64())
+        b.push_str(";)")
+        push_limits(mut b, mt.limits)
+        b.push_str(")\n")
+        mem_i += 1u32
+    }
+
+    // 6. Globals
+    let glob_i: u32 = imp_glob_idx
+    for g in m.globals {
+        push_indent(mut b, 1u64)
+        b.push_str("(global (;")
+        b.push_u64(glob_i.to_u64())
+        b.push_str(";) ")
+        if g.ty.mutable {
+            b.push_str("(mut ")
+            b.push_str(g.ty.content_type.wat_name())
+            b.push_byte(')')
+        } else {
+            b.push_str(g.ty.content_type.wat_name())
+        }
+        b.push_byte(' ')
+        push_const_expr_inline(mut b, g.init)
+        b.push_str(")\n")
+        glob_i += 1u32
+    }
+
+    // 7. Exports
+    for exp in m.exports {
+        push_indent(mut b, 1u64)
+        b.push_str("(export ")
+        push_wat_string(mut b, exp.name)
+        b.push_str(" (")
+        match exp.kind {
+            .Func => b.push_str("func "),
+            .Table => b.push_str("table "),
+            .Memory => b.push_str("memory "),
+            .Global => b.push_str("global "),
+        }
+        b.push_u64(exp.index.to_u64())
+        b.push_str("))\n")
+    }
+
+    // 8. Start
+    if m.start is .Some(sidx) {
+        push_indent(mut b, 1u64)
+        b.push_str("(start ")
+        b.push_u64(sidx.to_u64())
+        b.push_str(")\n")
+    }
+
+    // 9. Elements
+    let elem_i: u32 = 0u32
+    for seg in m.elements {
+        push_indent(mut b, 1u64)
+        b.push_str("(elem (;")
+        b.push_u64(elem_i.to_u64())
+        b.push_str(";)")
+        match seg.kind {
+            .Passive => {}
+            .Declared => b.push_str(" declare"),
+            .Active { table_index, offset } => {
+                if table_index != 0u32 {
+                    b.push_str(" (table ")
+                    b.push_u64(table_index.to_u64())
+                    b.push_byte(')')
+                }
+                b.push_byte(' ')
+                push_const_expr_inline(mut b, offset)
+            }
+        }
+        match seg.items {
+            .Functions(funcs) => {
+                b.push_str(" func")
+                for f in funcs {
+                    b.push_byte(' ')
+                    b.push_u64(f.to_u64())
+                }
+            }
+            .Expressions { ty, exprs } => {
+                b.push_byte(' ')
+                b.push_str(ty.wat_name())
+                for expr in exprs {
+                    b.push_str(" (item ")
+                    push_const_expr_inline(mut b, expr)
+                    b.push_byte(')')
+                }
+            }
+        }
+        b.push_str(")\n")
+        elem_i += 1u32
+    }
+
+    // 10. Data segments
+    let data_i: u32 = 0u32
+    for seg in m.datas {
+        push_indent(mut b, 1u64)
+        b.push_str("(data (;")
+        b.push_u64(data_i.to_u64())
+        b.push_str(";)")
+        match seg.kind {
+            .Passive => {}
+            .Active { memory_index, offset } => {
+                if memory_index != 0u32 {
+                    b.push_str(" (memory ")
+                    b.push_u64(memory_index.to_u64())
+                    b.push_byte(')')
+                }
+                b.push_byte(' ')
+                push_const_expr_inline(mut b, offset)
+            }
+        }
+        b.push_byte(' ')
+        push_wat_escaped_bytes(mut b, seg.data.view_of())
+        b.push_str(")\n")
+        data_i += 1u32
+    }
+
+    b.push_byte(')')
+    b.finish()
+}
+
+/// Parse a WebAssembly binary and disassemble it directly into WAT text.
+pub fn wasm_to_wat(bytes: [u8]) -> str fails { WasmError } {
+    let m: Module = parse_module(bytes)?
+    module_to_wat(m)
+}
+
+// ---------------------------------------------------------------------------
+// Module Inspection & Statistics (`ModuleSummary`)
+// ---------------------------------------------------------------------------
+
+/// Compute an audit summary (`ModuleSummary`) over a decoded `Module`.
+pub fn summarize_module(m: Module) -> ModuleSummary {
+    let imp_func: u32 = 0u32
+    let imp_table: u32 = 0u32
+    let imp_mem: u32 = 0u32
+    let imp_glob: u32 = 0u32
+    let uses_simd: bool = false
+    let uses_bulk: bool = m.data_count.is_some()
+
+    for ft in m.types {
+        for p in ft.params {
+            if p == .V128 { uses_simd = true }
+        }
+        for r in ft.results {
+            if r == .V128 { uses_simd = true }
+        }
+    }
+
+    for imp in m.imports {
+        match imp.kind {
+            .Func(_) => imp_func += 1u32,
+            .Table(_) => imp_table += 1u32,
+            .Memory(_) => imp_mem += 1u32,
+            .Global(gt) => {
+                imp_glob += 1u32
+                if gt.content_type == .V128 { uses_simd = true }
+            }
+        }
+    }
+
+    for g in m.globals {
+        if g.ty.content_type == .V128 { uses_simd = true }
+    }
+
+    for seg in m.elements {
+        if seg.kind is .Passive | .Declared {
+            uses_bulk = true
+        }
+    }
+
+    let total_instructions: u64 = 0u64
+    let total_code_bytes: u64 = 0u64
+    for body in m.codes {
+        total_code_bytes += body.body_size.to_u64()
+        total_instructions += body.operators.len()
+        for l in body.locals {
+            if l.ty == .V128 { uses_simd = true }
+        }
+        for op in body.operators {
+            if op.is_simd() { uses_simd = true }
+            if op.is_bulk_memory() { uses_bulk = true }
+        }
+    }
+
+    let total_data_bytes: u64 = 0u64
+    for d in m.datas {
+        total_data_bytes += d.data.len()
+        if d.kind is .Passive { uses_bulk = true }
+    }
+
+    let total_custom_bytes: u64 = 0u64
+    for cs in m.custom_sections {
+        total_custom_bytes += cs.data.len()
+    }
+
+    let module_name: Option<str> = match m.names {
+        .Some(ns) => ns.module_name.clone(),
+        .None => .None,
+    }
+
+    ModuleSummary {
+        version: m.version,
+        section_count: m.section_count,
+        custom_section_count: m.custom_sections.len().to_u32(),
+        type_count: m.types.len().to_u32(),
+        import_count: m.imports.len().to_u32(),
+        imported_func_count: imp_func,
+        imported_table_count: imp_table,
+        imported_memory_count: imp_mem,
+        imported_global_count: imp_glob,
+        defined_func_count: m.functions.len().to_u32(),
+        table_count: m.tables.len().to_u32(),
+        memory_count: m.memories.len().to_u32(),
+        global_count: m.globals.len().to_u32(),
+        export_count: m.exports.len().to_u32(),
+        has_start: m.start.is_some(),
+        element_count: m.elements.len().to_u32(),
+        data_count: m.datas.len().to_u32(),
+        has_data_count_section: m.data_count.is_some(),
+        total_instructions,
+        total_code_bytes,
+        total_data_bytes,
+        total_custom_bytes,
+        has_name_section: m.names.is_some(),
+        has_producers_section: m.producers.is_some(),
+        module_name,
+        uses_simd,
+        uses_bulk_memory: uses_bulk,
+    }
+}
+
+/// Parse a WebAssembly binary and return its `ModuleSummary`.
+pub fn summarize_bytes(bytes: [u8]) -> ModuleSummary fails { WasmError } {
+    let m: Module = parse_module(bytes)?
+    summarize_module(m)
+}

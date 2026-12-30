@@ -1,0 +1,343 @@
+/// Minimal WebAssembly binary encoder (`WasmBuilder`, `CodeBuilder`, LEB128 helpers)
+/// for constructing real WebAssembly 2.0 modules — both valid and intentionally malformed —
+/// in tests, fixtures, and tooling.
+namespace wasmparser
+
+/// Encode an unsigned 32-bit integer as canonical ULEB128 into `out`.
+pub fn push_leb_u32(mut out: Vec<u8>, val: u32) {
+    let v: u32 = val
+    while true {
+        let byte: u8 = (v & 0x7Fu32).to_u8()
+        v = v >> 7u32
+        if v == 0u32 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Encode an unsigned 64-bit integer as canonical ULEB128 into `out`.
+pub fn push_leb_u64(mut out: Vec<u8>, val: u64) {
+    let v: u64 = val
+    while true {
+        let byte: u8 = (v & 0x7Fu64).to_u8()
+        v = v >> 7u64
+        if v == 0u64 {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Encode a signed 32-bit integer as canonical SLEB128 into `out`.
+pub fn push_leb_i32(mut out: Vec<u8>, val: i32) {
+    let v: i32 = val
+    while true {
+        let byte: u8 = (v & 0x7Fi32).to_u8()
+        v = v >> 7i32
+        let sign_bit: bool = (byte & 0x40u8) != 0u8
+        if (v == 0i32 && !sign_bit) || (v == -1i32 && sign_bit) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Encode a signed 64-bit integer as canonical SLEB128 into `out`.
+pub fn push_leb_i64(mut out: Vec<u8>, val: i64) {
+    let v: i64 = val
+    while true {
+        let byte: u8 = (v & 0x7Fi64).to_u8()
+        v = v >> 7i64
+        let sign_bit: bool = (byte & 0x40u8) != 0u8
+        if (v == 0i64 && !sign_bit) || (v == -1i64 && sign_bit) {
+            out.push(byte)
+            break
+        }
+        out.push(byte | 0x80u8)
+    }
+}
+
+/// Encode a little-endian `u32` (4 bytes) into `out`.
+pub fn push_u32_le(mut out: Vec<u8>, v: u32) {
+    out.push((v & 0xFFu32).to_u8())
+    out.push(((v >> 8u32) & 0xFFu32).to_u8())
+    out.push(((v >> 16u32) & 0xFFu32).to_u8())
+    out.push(((v >> 24u32) & 0xFFu32).to_u8())
+}
+
+/// Encode a little-endian `u64` (8 bytes) into `out`.
+pub fn push_u64_le(mut out: Vec<u8>, v: u64) {
+    for i in 0..8u64 {
+        out.push(((v >> (i * 8u64)) & 0xFFu64).to_u8())
+    }
+}
+
+/// Encode a length-prefixed UTF-8 WebAssembly string into `out`.
+pub fn push_wasm_str(mut out: Vec<u8>, s: str) {
+    let bytes: Vec<u8> = std.bytes.of_str(s)
+    push_leb_u32(mut out, bytes.len().to_u32())
+    out.push_bytes(bytes.view_of())
+}
+
+/// Encode a length-prefixed raw section (`section_id`, `leb_u32(payload.len)`, `payload`).
+pub fn push_raw_section(mut out: Vec<u8>, section_id: u8, payload: [u8]) {
+    out.push(section_id)
+    push_leb_u32(mut out, payload.len.to_u32())
+    out.push_bytes(payload)
+}
+
+/// Low-level WebAssembly module binary builder (`WasmBuilder`).
+/// Emits `\0asm` + version `1` on construction and allows appending any standard or custom
+/// section cleanly (as well as raw bytes for negative/malformed test cases).
+pub struct WasmBuilder {
+    pub bytes: Vec<u8>,
+}
+
+/// Create a `WasmBuilder` initialized with the WebAssembly 1.0/2.0 magic header `\0asm` and version `1`.
+pub fn WasmBuilder.new() -> WasmBuilder {
+    WasmBuilder {
+        bytes: [0x00u8, 0x61u8, 0x73u8, 0x6Du8, 0x01u8, 0x00u8, 0x00u8, 0x00u8],
+    }
+}
+
+/// Create an empty `WasmBuilder` with no header bytes (useful for custom header/magic tests).
+pub fn WasmBuilder.empty() -> WasmBuilder {
+    WasmBuilder { bytes: [] }
+}
+
+/// Consume the builder and return the assembled `.wasm` binary bytes.
+pub fn WasmBuilder.finish(move wb: WasmBuilder) -> Vec<u8> {
+    wb.bytes
+}
+
+/// Append a raw section with explicit ID and payload bytes.
+pub fn WasmBuilder.raw_section(mut wb: WasmBuilder, section_id: u8, payload: [u8]) {
+    push_raw_section(mut wb.bytes, section_id, payload)
+}
+
+/// Append a Custom section (`id = 0`) with `name` and raw `data`.
+pub fn WasmBuilder.custom_section(mut wb: WasmBuilder, name: str, data: [u8]) {
+    let payload: Vec<u8> = []
+    push_wasm_str(mut payload, name)
+    payload.push_bytes(data)
+    push_raw_section(mut wb.bytes, 0u8, payload.view_of())
+}
+
+/// Append a Type section (`id = 1`) from a list of `FuncType` signatures.
+pub fn WasmBuilder.type_section(mut wb: WasmBuilder, types: [FuncType]) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, types.len.to_u32())
+    for ft in types {
+        payload.push(0x60u8)
+        push_leb_u32(mut payload, ft.params.len().to_u32())
+        for p in ft.params {
+            payload.push(p.as_byte())
+        }
+        push_leb_u32(mut payload, ft.results.len().to_u32())
+        for r in ft.results {
+            payload.push(r.as_byte())
+        }
+    }
+    push_raw_section(mut wb.bytes, 1u8, payload.view_of())
+}
+
+priv fn push_limits_bin(mut out: Vec<u8>, lim: Limits) {
+    let flags: u8 = 0u8
+    if lim.max.is_some() { flags |= 0x01u8 }
+    if lim.shared { flags |= 0x02u8 }
+    if lim.memory64 { flags |= 0x04u8 }
+    out.push(flags)
+    if lim.memory64 {
+        push_leb_u64(mut out, lim.min)
+        if lim.max is .Some(mx) {
+            push_leb_u64(mut out, mx)
+        }
+    } else {
+        push_leb_u32(mut out, lim.min.to_u32())
+        if lim.max is .Some(mx) {
+            push_leb_u32(mut out, mx.to_u32())
+        }
+    }
+}
+
+/// Append an Import section (`id = 2`).
+pub fn WasmBuilder.import_section(mut wb: WasmBuilder, imports: [Import]) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, imports.len.to_u32())
+    for imp in imports {
+        push_wasm_str(mut payload, imp.module)
+        push_wasm_str(mut payload, imp.name)
+        match imp.kind {
+            .Func(ty_idx) => {
+                payload.push(0x00u8)
+                push_leb_u32(mut payload, ty_idx)
+            }
+            .Table(tt) => {
+                payload.push(0x01u8)
+                payload.push(tt.element_type.as_byte())
+                push_limits_bin(mut payload, tt.limits)
+            }
+            .Memory(mt) => {
+                payload.push(0x02u8)
+                push_limits_bin(mut payload, mt.limits)
+            }
+            .Global(gt) => {
+                payload.push(0x03u8)
+                payload.push(gt.content_type.as_byte())
+                payload.push(if gt.mutable { 0x01u8 } else { 0x00u8 })
+            }
+        }
+    }
+    push_raw_section(mut wb.bytes, 2u8, payload.view_of())
+}
+
+/// Append a Function section (`id = 3`) mapping each defined function to its type index.
+pub fn WasmBuilder.function_section(mut wb: WasmBuilder, type_indices: [u32]) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, type_indices.len.to_u32())
+    for idx in type_indices {
+        push_leb_u32(mut payload, idx)
+    }
+    push_raw_section(mut wb.bytes, 3u8, payload.view_of())
+}
+
+/// Append a Table section (`id = 4`).
+pub fn WasmBuilder.table_section(mut wb: WasmBuilder, tables: [TableType]) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, tables.len.to_u32())
+    for tt in tables {
+        payload.push(tt.element_type.as_byte())
+        push_limits_bin(mut payload, tt.limits)
+    }
+    push_raw_section(mut wb.bytes, 4u8, payload.view_of())
+}
+
+/// Append a Memory section (`id = 5`).
+pub fn WasmBuilder.memory_section(mut wb: WasmBuilder, memories: [MemoryType]) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, memories.len.to_u32())
+    for mt in memories {
+        push_limits_bin(mut payload, mt.limits)
+    }
+    push_raw_section(mut wb.bytes, 5u8, payload.view_of())
+}
+
+/// Append a Global section (`id = 6`) where each item is `(GlobalType, raw_init_expr_bytes)`.
+pub fn WasmBuilder.global_section_raw(mut wb: WasmBuilder, globals: [(GlobalType, Vec<u8>)]) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, globals.len.to_u32())
+    for entry in globals {
+        payload.push(entry.0.content_type.as_byte())
+        payload.push(if entry.0.mutable { 0x01u8 } else { 0x00u8 })
+        payload.push_bytes(entry.1.view_of())
+    }
+    push_raw_section(mut wb.bytes, 6u8, payload.view_of())
+}
+
+/// Append an Export section (`id = 7`).
+pub fn WasmBuilder.export_section(mut wb: WasmBuilder, exports: [Export]) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, exports.len.to_u32())
+    for exp in exports {
+        push_wasm_str(mut payload, exp.name)
+        let k: u8 = match exp.kind {
+            .Func => 0x00u8,
+            .Table => 0x01u8,
+            .Memory => 0x02u8,
+            .Global => 0x03u8,
+        }
+        payload.push(k)
+        push_leb_u32(mut payload, exp.index)
+    }
+    push_raw_section(mut wb.bytes, 7u8, payload.view_of())
+}
+
+/// Append a Start section (`id = 8`).
+pub fn WasmBuilder.start_section(mut wb: WasmBuilder, func_idx: u32) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, func_idx)
+    push_raw_section(mut wb.bytes, 8u8, payload.view_of())
+}
+
+/// Append a DataCount section (`id = 12`).
+pub fn WasmBuilder.data_count_section(mut wb: WasmBuilder, count: u32) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, count)
+    push_raw_section(mut wb.bytes, 12u8, payload.view_of())
+}
+
+/// Encode a function body (`locals` + raw instruction bytes including final `0x0B` end)
+/// into a length-prefixed body vector suitable for `WasmBuilder.code_section_raw`.
+pub fn encode_func_body(locals: [LocalDecl], code: [u8]) -> Vec<u8> {
+    let body: Vec<u8> = []
+    push_leb_u32(mut body, locals.len.to_u32())
+    for l in locals {
+        push_leb_u32(mut body, l.count)
+        body.push(l.ty.as_byte())
+    }
+    body.push_bytes(code)
+    let wrapped: Vec<u8> = []
+    push_leb_u32(mut wrapped, body.len().to_u32())
+    wrapped.push_bytes(body.view_of())
+    wrapped
+}
+
+/// Append a Code section (`id = 10`) from pre-encoded length-prefixed function bodies.
+pub fn WasmBuilder.code_section_raw(mut wb: WasmBuilder, bodies: [Vec<u8>]) {
+    let payload: Vec<u8> = []
+    push_leb_u32(mut payload, bodies.len.to_u32())
+    for b in bodies {
+        payload.push_bytes(b.view_of())
+    }
+    push_raw_section(mut wb.bytes, 10u8, payload.view_of())
+}
+
+/// Encode a WebAssembly `name` custom section subsection `(sub_id, payload)`.
+pub fn push_name_subsection(mut out: Vec<u8>, sub_id: u8, payload: [u8]) {
+    out.push(sub_id)
+    push_leb_u32(mut out, payload.len.to_u32())
+    out.push_bytes(payload)
+}
+
+/// Encode a `NameMap` (`count`, then `(index, name)` pairs) for a `name` subsection.
+pub fn encode_name_map(entries: [NameEntry]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_leb_u32(mut out, entries.len.to_u32())
+    for e in entries {
+        push_leb_u32(mut out, e.index)
+        push_wasm_str(mut out, e.name)
+    }
+    out
+}
+
+/// Encode an `IndirectNameMap` (`count`, then `(func_index, NameMap)` pairs).
+pub fn encode_indirect_name_map(entries: [IndirectNameEntry]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_leb_u32(mut out, entries.len.to_u32())
+    for e in entries {
+        push_leb_u32(mut out, e.index)
+        let inner: Vec<u8> = encode_name_map(e.names.view_of())
+        out.push_bytes(inner.view_of())
+    }
+    out
+}
+
+/// Encode an `i32.const v; end` constant expression.
+pub fn const_i32_bytes(v: i32) -> Vec<u8> {
+    let out: Vec<u8> = [0x41u8]
+    push_leb_i32(mut out, v)
+    out.push(0x0Bu8)
+    out
+}
+
+/// Encode an `i64.const v; end` constant expression.
+pub fn const_i64_bytes(v: i64) -> Vec<u8> {
+    let out: Vec<u8> = [0x42u8]
+    push_leb_i64(mut out, v)
+    out.push(0x0Bu8)
+    out
+}

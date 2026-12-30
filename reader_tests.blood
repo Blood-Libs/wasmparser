@@ -1,0 +1,230 @@
+/// Unit tests for `BinaryReader`: LEB128 (u32, u64, i32, i64, i33) canonical/overlong/overflow
+/// boundaries, fixed-width little-endian integers/floats, strict UTF-8 strings, and zero-copy slicing.
+namespace wasmparser
+
+priv fn read_u32_all(bytes: [u8]) -> u32 fails { WasmError } {
+    let r: BinaryReader = BinaryReader.from_bytes(bytes)
+    let v: u32 = r.read_var_u32()?
+    assert r.eof()
+    v
+}
+
+priv fn read_u64_all(bytes: [u8]) -> u64 fails { WasmError } {
+    let r: BinaryReader = BinaryReader.from_bytes(bytes)
+    let v: u64 = r.read_var_u64()?
+    assert r.eof()
+    v
+}
+
+priv fn read_i32_all(bytes: [u8]) -> i32 fails { WasmError } {
+    let r: BinaryReader = BinaryReader.from_bytes(bytes)
+    let v: i32 = r.read_var_i32()?
+    assert r.eof()
+    v
+}
+
+priv fn read_i64_all(bytes: [u8]) -> i64 fails { WasmError } {
+    let r: BinaryReader = BinaryReader.from_bytes(bytes)
+    let v: i64 = r.read_var_i64()?
+    assert r.eof()
+    v
+}
+
+priv fn read_i33_all(bytes: [u8]) -> i64 fails { WasmError } {
+    let r: BinaryReader = BinaryReader.from_bytes(bytes)
+    let v: i64 = r.read_var_i33()?
+    assert r.eof()
+    v
+}
+
+test "BinaryReader fixed-width integers, floats, NaN bits, and zero-copy sub_reader" {
+    let buf: Vec<u8> = []
+    buf.push(0xABu8)
+    push_u32_le(mut buf, 0x1234_5678u32)
+    push_u64_le(mut buf, 0x0102_0304_0506_0708u64)
+    push_u32_le(mut buf, 0x3FC0_0000u32) // 1.5f32
+    push_u64_le(mut buf, 0xC009_21FB_5444_2D18u64) // -3.141592653589793f64
+    push_u32_le(mut buf, 0x7FC1_2345u32) // custom quiet NaN f32 payload
+    push_u64_le(mut buf, 0xFFF8_0000_0000_0007u64) // negative NaN f64 payload
+
+    let r: BinaryReader = BinaryReader.new(buf.view_of(), 100u64)
+    assert r.original_position() == 100u64
+    assert r.peek_u8()? == 0xABu8
+    assert r.read_u8()? == 0xABu8
+    assert r.read_u32_le()? == 0x1234_5678u32
+    assert r.read_u64_le()? == 0x0102_0304_0506_0708u64
+    assert r.read_f32_le()?.to_bits() == 0x3FC0_0000u32
+    assert r.read_f64_le()?.to_bits() == 0xC009_21FB_5444_2D18u64
+
+    let sub: BinaryReader = r.sub_reader(12u64)?
+    assert r.eof()
+    assert sub.original_position() == 125u64
+    assert sub.read_ieee32()?.bits == 0x7FC1_2345u32
+    assert sub.read_ieee64()?.bits == 0xFFF8_0000_0000_0007u64
+    assert sub.eof()
+
+    // Reading past EOF fails cleanly with UnexpectedEof
+    let eof_err: WasmErrorKind = try {
+        let _ = sub.read_u8()?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert eof_err == .UnexpectedEof
+}
+
+test "BinaryReader strict LEB128 var_u32 valid boundaries and rejections" {
+    assert read_u32_all([0x00u8])? == 0u32
+    assert read_u32_all([0x7Fu8])? == 127u32
+    assert read_u32_all([0x80u8, 0x01u8])? == 128u32
+    assert read_u32_all([0xE5u8, 0x8Eu8, 0x26u8])? == 624485u32
+    // Overlong-but-within-5-bytes encoding of 0 is legal in WASM LEB128
+    assert read_u32_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8])? == 0u32
+    assert read_u32_all([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8])? == 0xFFFF_FFFFu32
+
+    // Nonzero unused bits in 5th byte (0x10..0x7F) must fail with IntegerOverflow
+    let k1: WasmErrorKind = try {
+        let _ = read_u32_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k1 == .IntegerOverflow
+
+    // 6-byte var_u32 (continuation bit set on 5th byte) must fail with IntegerTooLong
+    let k2: WasmErrorKind = try {
+        let _ = read_u32_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k2 == .IntegerTooLong
+
+    // Truncated LEB128 must fail with UnexpectedEof
+    let k3: WasmErrorKind = try {
+        let _ = read_u32_all([0x80u8, 0x80u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k3 == .UnexpectedEof
+}
+
+test "BinaryReader strict LEB128 var_u64 valid boundaries and rejections" {
+    assert read_u64_all([0x00u8])? == 0u64
+    assert read_u64_all([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x01u8])? == std.u64.MAX
+    assert read_u64_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8])? == 0u64
+
+    // Bit 1 set on 10th byte overflows u64
+    let k1: WasmErrorKind = try {
+        let _ = read_u64_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x02u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k1 == .IntegerOverflow
+
+    // 11-byte var_u64
+    let k2: WasmErrorKind = try {
+        let _ = read_u64_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k2 == .IntegerTooLong
+}
+
+test "BinaryReader strict LEB128 var_i32, var_i64, and var_i33 sign extension and bounds" {
+    // i32
+    assert read_i32_all([0x00u8])? == 0i32
+    assert read_i32_all([0x7Fu8])? == -1i32
+    assert read_i32_all([0x40u8])? == -64i32
+    assert read_i32_all([0x3Fu8])? == 63i32
+    assert read_i32_all([0xC0u8, 0x00u8])? == 64i32
+    assert read_i32_all([0xBFu8, 0x7Fu8])? == -65i32
+    assert read_i32_all([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x07u8])? == 2147483647i32
+    assert read_i32_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x78u8])? == -2147483648i32
+    assert read_i32_all([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8])? == -1i32
+
+    // Invalid sign-extension bits in 5th byte of i32 (0x08 has bit 3 set, bits 4..6 clear)
+    let bad_i32: WasmErrorKind = try {
+        let _ = read_i32_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x08u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert bad_i32 == .IntegerOverflow
+
+    // i64 extremes
+    assert read_i64_all([0x7Fu8])? == -1i64
+    assert read_i64_all([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x00u8])? == std.i64.MAX
+    assert read_i64_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x7Fu8])? == std.i64.MIN
+
+    // Invalid 10th byte for i64 (0x01 has bit 0 set without bits 1..6 set)
+    let bad_i64: WasmErrorKind = try {
+        let _ = read_i64_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert bad_i64 == .IntegerOverflow
+
+    // i33 (s33) — matches upstream binary_reader.rs unit tests
+    assert read_i33_all([0x00u8])? == 0i64
+    assert read_i33_all([0x7Fu8])? == -1i64
+    assert read_i33_all([0xC0u8, 0xFFu8, 0xFFu8, 0x7Fu8])? == -64i64
+    assert read_i33_all([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8])? == -1i64
+    assert read_i33_all([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x0Fu8])? == 4294967295i64
+    assert read_i33_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x70u8])? == -4294967296i64
+    assert read_i33_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x00u8])? == 0i64
+
+    // Invalid unused bits in 5th byte of i33
+    let bad_i33: WasmErrorKind = try {
+        let _ = read_i33_all([0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x10u8])?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert bad_i33 == .IntegerOverflow
+}
+
+test "BinaryReader read_str enforces strict UTF-8 and string size limits" {
+    // Valid ASCII + multibyte UTF-8 ("olá🚀")
+    let valid: Vec<u8> = []
+    push_wasm_str(mut valid, "olá🚀")
+    let r1: BinaryReader = BinaryReader.from_bytes(valid.view_of())
+    assert r1.read_str()? == "olá🚀"
+    assert r1.eof()
+
+    // Invalid UTF-8: overlong 2-byte NUL (0xC0 0x80)
+    let bad_overlong: Vec<u8> = [0x02u8, 0xC0u8, 0x80u8]
+    let r2: BinaryReader = BinaryReader.from_bytes(bad_overlong.view_of())
+    let k1: WasmErrorKind = try {
+        let _ = r2.read_str()?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k1 == .InvalidUtf8
+
+    // Invalid UTF-8: surrogate U+D800 (0xED 0xA0 0x80)
+    let bad_surr: Vec<u8> = [0x03u8, 0xEDu8, 0xA0u8, 0x80u8]
+    let r3: BinaryReader = BinaryReader.from_bytes(bad_surr.view_of())
+    let k2: WasmErrorKind = try {
+        let _ = r3.read_str()?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k2 == .InvalidUtf8
+
+    // Enforces string limit
+    let r4: BinaryReader = BinaryReader.from_bytes(valid.view_of())
+    let k3: WasmErrorKind = try {
+        let _ = r4.read_str_limited(3u32)?
+        .InvalidOpcode
+    } catch {
+        WasmError { kind, .. } => kind,
+    }
+    assert k3 == .LimitExceeded
+}

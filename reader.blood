@@ -1,0 +1,419 @@
+/// Bounds-checked zero-copy binary reader over `[u8]` for WebAssembly binary format primitives:
+/// fixed-width little-endian integers/floats, strict LEB128 (u32, u64, i32, i64, i33),
+/// strict UTF-8 strings, and sub-slice windowing.
+namespace wasmparser
+
+/// Zero-copy binary reader positioned within a borrowed `[u8]` byte slice.
+@derive(Copy)
+pub struct BinaryReader {
+    priv data: [u8],
+    priv pos: u64,
+    priv base_offset: u64,
+}
+
+/// Create a `BinaryReader` over `data` starting at stream offset `original_offset`.
+@inline
+pub fn BinaryReader.new(data: [u8], original_offset: u64) -> BinaryReader {
+    BinaryReader { data, pos: 0u64, base_offset: original_offset }
+}
+
+/// Create a `BinaryReader` over `data` starting at offset `0`.
+@inline
+pub fn BinaryReader.from_bytes(data: [u8]) -> BinaryReader {
+    BinaryReader { data, pos: 0u64, base_offset: 0u64 }
+}
+
+/// Current byte position relative to this reader's slice.
+@inline
+pub fn BinaryReader.position(r: BinaryReader) -> u64 {
+    r.pos
+}
+
+/// Absolute byte position in the original WebAssembly stream (`base_offset + pos`).
+@inline
+pub fn BinaryReader.original_position(r: BinaryReader) -> u64 {
+    r.base_offset + r.pos
+}
+
+/// Number of unread bytes remaining in this reader.
+@inline
+pub fn BinaryReader.remaining(r: BinaryReader) -> u64 {
+    if r.pos <= r.data.len { r.data.len - r.pos } else { 0u64 }
+}
+
+/// Whether this reader has consumed all bytes in its slice.
+@inline
+pub fn BinaryReader.eof(r: BinaryReader) -> bool {
+    r.pos >= r.data.len
+}
+
+/// Full byte range `[base_offset, base_offset + data.len)` covered by this reader.
+@inline
+pub fn BinaryReader.range(r: BinaryReader) -> ByteRange {
+    ByteRange { start: r.base_offset, end: r.base_offset + r.data.len }
+}
+
+/// Borrow the unread tail of this reader without copying.
+@inline
+pub fn BinaryReader.remaining_bytes(r: BinaryReader) -> [u8] {
+    r.data[r.pos..r.data.len]
+}
+
+/// Peek the next byte without advancing the cursor.
+pub fn BinaryReader.peek_u8(r: BinaryReader) -> u8 fails { WasmError } {
+    if r.pos >= r.data.len {
+        fail WasmError.new(.UnexpectedEof, r.original_position(), "unexpected end of input")
+    }
+    r.data[r.pos]
+}
+
+/// Read a single `u8` and advance by 1 byte.
+pub fn BinaryReader.read_u8(mut r: BinaryReader) -> u8 fails { WasmError } {
+    if r.pos >= r.data.len {
+        fail WasmError.new(.UnexpectedEof, r.original_position(), "unexpected end of input")
+    }
+    let b: u8 = r.data[r.pos]
+    r.pos += 1u64
+    b
+}
+
+/// Borrow a contiguous sub-slice of `len` bytes zero-copy and advance by `len`.
+pub fn BinaryReader.read_bytes(mut r: BinaryReader, len: u64) -> [u8] fails { WasmError } {
+    if len > r.remaining() {
+        fail WasmError.new(.UnexpectedEof, r.original_position(), "unexpected end of input reading bytes")
+    }
+    let start: u64 = r.pos
+    let end: u64 = start + len
+    r.pos = end
+    r.data[start..end]
+}
+
+/// Create a bounded child `BinaryReader` covering the next `len` bytes and advance `r` past them.
+pub fn BinaryReader.sub_reader(mut r: BinaryReader, len: u64) -> BinaryReader fails { WasmError } {
+    let sub_off: u64 = r.original_position()
+    let slice: [u8] = r.read_bytes(len)?
+    BinaryReader.new(slice, sub_off)
+}
+
+/// Read a little-endian 32-bit unsigned integer (`4` bytes).
+pub fn BinaryReader.read_u32_le(mut r: BinaryReader) -> u32 fails { WasmError } {
+    let s: [u8] = r.read_bytes(4u64)?
+    let b0: u32 = s[0u64].to_u32()
+    let b1: u32 = s[1u64].to_u32() << 8u32
+    let b2: u32 = s[2u64].to_u32() << 16u32
+    let b3: u32 = s[3u64].to_u32() << 24u32
+    b0 | b1 | b2 | b3
+}
+
+/// Read a little-endian 64-bit unsigned integer (`8` bytes).
+pub fn BinaryReader.read_u64_le(mut r: BinaryReader) -> u64 fails { WasmError } {
+    let s: [u8] = r.read_bytes(8u64)?
+    let b0: u64 = s[0u64].to_u64()
+    let b1: u64 = s[1u64].to_u64() << 8u64
+    let b2: u64 = s[2u64].to_u64() << 16u64
+    let b3: u64 = s[3u64].to_u64() << 24u64
+    let b4: u64 = s[4u64].to_u64() << 32u64
+    let b5: u64 = s[5u64].to_u64() << 40u64
+    let b6: u64 = s[6u64].to_u64() << 48u64
+    let b7: u64 = s[7u64].to_u64() << 56u64
+    b0 | b1 | b2 | b3 | b4 | b5 | b6 | b7
+}
+
+/// Read a little-endian IEEE-754 binary32 float (`4` bytes).
+pub fn BinaryReader.read_f32_le(mut r: BinaryReader) -> f32 fails { WasmError } {
+    let bits: u32 = r.read_u32_le()?
+    std.f32.from_bits(bits)
+}
+
+/// Read a little-endian IEEE-754 binary64 float (`8` bytes).
+pub fn BinaryReader.read_f64_le(mut r: BinaryReader) -> f64 fails { WasmError } {
+    let bits: u64 = r.read_u64_le()?
+    std.f64.from_bits(bits)
+}
+
+/// Read a little-endian IEEE-754 binary32 bit pattern (`Ieee32`, preserving exact NaN payload).
+pub fn BinaryReader.read_ieee32(mut r: BinaryReader) -> Ieee32 fails { WasmError } {
+    Ieee32 { bits: r.read_u32_le()? }
+}
+
+/// Read a little-endian IEEE-754 binary64 bit pattern (`Ieee64`, preserving exact NaN payload).
+pub fn BinaryReader.read_ieee64(mut r: BinaryReader) -> Ieee64 fails { WasmError } {
+    Ieee64 { bits: r.read_u64_le()? }
+}
+
+/// Read a 16-byte SIMD `V128` immediate.
+pub fn BinaryReader.read_v128(mut r: BinaryReader) -> V128 fails { WasmError } {
+    let s: [u8] = r.read_bytes(16u64)?
+    V128 {
+        bytes: [
+            s[0u64], s[1u64], s[2u64], s[3u64],
+            s[4u64], s[5u64], s[6u64], s[7u64],
+            s[8u64], s[9u64], s[10u64], s[11u64],
+            s[12u64], s[13u64], s[14u64], s[15u64],
+        ],
+    }
+}
+
+/// Read a strict WebAssembly unsigned 32-bit LEB128 integer (at most 5 bytes; rejects
+/// overlong encodings and nonzero unused high bits on the 5th byte).
+pub fn BinaryReader.read_var_u32(mut r: BinaryReader) -> u32 fails { WasmError } {
+    let b0: u8 = r.read_u8()?
+    if (b0 & 0x80u8) == 0u8 {
+        return b0.to_u32()
+    }
+    let result: u32 = (b0 & 0x7Fu8).to_u32()
+    let shift: u32 = 7u32
+    while true {
+        let byte_off: u64 = r.original_position()
+        let b: u8 = r.read_u8()?
+        if shift == 28u32 {
+            if (b & 0x80u8) != 0u8 {
+                fail WasmError.new(.IntegerTooLong, byte_off, "invalid var_u32: integer representation too long")
+            }
+            if (b & 0xF0u8) != 0u8 {
+                fail WasmError.new(.IntegerOverflow, byte_off, "invalid var_u32: integer too large")
+            }
+            return result | ((b & 0x0Fu8).to_u32() << 28u32)
+        }
+        result |= (b & 0x7Fu8).to_u32() << shift
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u32
+    }
+    result
+}
+
+/// Read a strict WebAssembly unsigned 64-bit LEB128 integer (at most 10 bytes; rejects
+/// overlong encodings and nonzero unused high bits on the 10th byte).
+pub fn BinaryReader.read_var_u64(mut r: BinaryReader) -> u64 fails { WasmError } {
+    let b0: u8 = r.read_u8()?
+    if (b0 & 0x80u8) == 0u8 {
+        return b0.to_u64()
+    }
+    let result: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    while true {
+        let byte_off: u64 = r.original_position()
+        let b: u8 = r.read_u8()?
+        if shift == 63u64 {
+            if (b & 0x80u8) != 0u8 {
+                fail WasmError.new(.IntegerTooLong, byte_off, "invalid var_u64: integer representation too long")
+            }
+            if (b & 0xFEu8) != 0u8 {
+                fail WasmError.new(.IntegerOverflow, byte_off, "invalid var_u64: integer too large")
+            }
+            return result | ((b & 0x01u8).to_u64() << 63u64)
+        }
+        result |= (b & 0x7Fu8).to_u64() << shift
+        if (b & 0x80u8) == 0u8 {
+            return result
+        }
+        shift += 7u64
+    }
+    result
+}
+
+/// Read a strict WebAssembly signed 32-bit LEB128 integer (at most 5 bytes; enforces
+/// canonical sign-extension in unused high bits of the 5th byte).
+pub fn BinaryReader.read_var_i32(mut r: BinaryReader) -> i32 fails { WasmError } {
+    let b0: u8 = r.read_u8()?
+    if (b0 & 0x80u8) == 0u8 {
+        let v: u32 = b0.to_u32()
+        if (b0 & 0x40u8) != 0u8 {
+            return (v | 0xFFFF_FF80u32).to_i32()
+        }
+        return v.to_i32()
+    }
+    let result: u32 = (b0 & 0x7Fu8).to_u32()
+    let shift: u32 = 7u32
+    while true {
+        let byte_off: u64 = r.original_position()
+        let b: u8 = r.read_u8()?
+        if shift == 28u32 {
+            if (b & 0x80u8) != 0u8 {
+                fail WasmError.new(.IntegerTooLong, byte_off, "invalid var_i32: integer representation too long")
+            }
+            let sign_bit: bool = (b & 0x08u8) != 0u8
+            let unused: u8 = b & 0x70u8
+            if (!sign_bit && unused != 0u8) || (sign_bit && unused != 0x70u8) {
+                fail WasmError.new(.IntegerOverflow, byte_off, "invalid var_i32: integer too large")
+            }
+            return (result | ((b & 0x0Fu8).to_u32() << 28u32)).to_i32()
+        }
+        result |= (b & 0x7Fu8).to_u32() << shift
+        let next_shift: u32 = shift + 7u32
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                result |= (0xFFFF_FFFFu32 << next_shift)
+            }
+            return result.to_i32()
+        }
+        shift = next_shift
+    }
+    result.to_i32()
+}
+
+/// Read a strict WebAssembly signed 64-bit LEB128 integer (at most 10 bytes; enforces
+/// canonical sign-extension in unused high bits of the 10th byte).
+pub fn BinaryReader.read_var_i64(mut r: BinaryReader) -> i64 fails { WasmError } {
+    let b0: u8 = r.read_u8()?
+    if (b0 & 0x80u8) == 0u8 {
+        let v: u64 = b0.to_u64()
+        if (b0 & 0x40u8) != 0u8 {
+            return (v | 0xFFFF_FFFF_FFFF_FF80u64).to_i64()
+        }
+        return v.to_i64()
+    }
+    let result: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    while true {
+        let byte_off: u64 = r.original_position()
+        let b: u8 = r.read_u8()?
+        if shift == 63u64 {
+            if (b & 0x80u8) != 0u8 {
+                fail WasmError.new(.IntegerTooLong, byte_off, "invalid var_i64: integer representation too long")
+            }
+            if b != 0x00u8 && b != 0x7Fu8 {
+                fail WasmError.new(.IntegerOverflow, byte_off, "invalid var_i64: integer too large")
+            }
+            return (result | ((b & 0x01u8).to_u64() << 63u64)).to_i64()
+        }
+        result |= (b & 0x7Fu8).to_u64() << shift
+        let next_shift: u64 = shift + 7u64
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                result |= (0xFFFF_FFFF_FFFF_FFFFu64 << next_shift)
+            }
+            return result.to_i64()
+        }
+        shift = next_shift
+    }
+    result.to_i64()
+}
+
+/// Read a strict WebAssembly signed 33-bit LEB128 integer (`s33`, returned as `i64`),
+/// used for `blocktype` indices (at most 5 bytes; enforces canonical sign bits in bits 5..6).
+pub fn BinaryReader.read_var_i33(mut r: BinaryReader) -> i64 fails { WasmError } {
+    let b0: u8 = r.read_u8()?
+    if (b0 & 0x80u8) == 0u8 {
+        let v: u64 = b0.to_u64()
+        if (b0 & 0x40u8) != 0u8 {
+            return (v | 0xFFFF_FFFF_FFFF_FF80u64).to_i64()
+        }
+        return v.to_i64()
+    }
+    let result: u64 = (b0 & 0x7Fu8).to_u64()
+    let shift: u64 = 7u64
+    while true {
+        let byte_off: u64 = r.original_position()
+        let b: u8 = r.read_u8()?
+        if shift == 28u64 {
+            if (b & 0x80u8) != 0u8 {
+                fail WasmError.new(.IntegerTooLong, byte_off, "invalid var_i33: integer representation too long")
+            }
+            let sign_bit: bool = (b & 0x10u8) != 0u8
+            let unused: u8 = b & 0x60u8
+            if (!sign_bit && unused != 0u8) || (sign_bit && unused != 0x60u8) {
+                fail WasmError.new(.IntegerOverflow, byte_off, "invalid var_i33: integer too large")
+            }
+            let acc: u64 = result | ((b & 0x1Fu8).to_u64() << 28u64)
+            if sign_bit {
+                return (acc | (0xFFFF_FFFF_FFFF_FFFFu64 << 33u64)).to_i64()
+            }
+            return acc.to_i64()
+        }
+        result |= (b & 0x7Fu8).to_u64() << shift
+        let next_shift: u64 = shift + 7u64
+        if (b & 0x80u8) == 0u8 {
+            if (b & 0x40u8) != 0u8 {
+                result |= (0xFFFF_FFFF_FFFF_FFFFu64 << next_shift)
+            }
+            return result.to_i64()
+        }
+        shift = next_shift
+    }
+    result.to_i64()
+}
+
+/// Alias for `read_var_i33` matching upstream `wasmparser::BinaryReader::read_var_s33`.
+@inline
+pub fn BinaryReader.read_var_s33(mut r: BinaryReader) -> i64 fails { WasmError } {
+    r.read_var_i33()?
+}
+
+/// Read a length-prefixed UTF-8 WebAssembly name (`u32` byte length + strict UTF-8 payload),
+/// enforcing `max_len` (`0` disables the upper bound).
+pub fn BinaryReader.read_str_limited(mut r: BinaryReader, max_len: u32) -> str fails { WasmError } {
+    let len_off: u64 = r.original_position()
+    let len: u32 = r.read_var_u32()?
+    if max_len > 0u32 && len > max_len {
+        fail WasmError.new(.LimitExceeded, len_off, "string length exceeds limit")
+    }
+    let str_off: u64 = r.original_position()
+    let raw: [u8] = r.read_bytes(len.to_u64())?
+    let out: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { at } => fail WasmError.new(.InvalidUtf8, str_off + at, "malformed UTF-8 string"),
+    }
+    out
+}
+
+/// Read a length-prefixed UTF-8 WebAssembly string with default maximum length (`100_000` bytes).
+pub fn BinaryReader.read_str(mut r: BinaryReader) -> str fails { WasmError } {
+    r.read_str_limited(100_000u32)?
+}
+
+/// Read a length-prefixed UTF-8 WebAssembly string with no length cap (used in `name`/`producers`
+/// custom sections, matching browser/upstream behavior).
+pub fn BinaryReader.read_unlimited_str(mut r: BinaryReader) -> str fails { WasmError } {
+    r.read_str_limited(0u32)?
+}
+
+/// Read a WebAssembly value type (`ValType`).
+pub fn BinaryReader.read_val_type(mut r: BinaryReader) -> ValType fails { WasmError } {
+    let off: u64 = r.original_position()
+    let b: u8 = r.read_u8()?
+    let .Some(vt) = ValType.from_byte(b) else {
+        fail WasmError.new(.InvalidEncoding, off, "invalid value type byte")
+    }
+    vt
+}
+
+/// Read a WebAssembly reference type (`RefType`: `0x70` funcref, `0x6F` externref).
+pub fn BinaryReader.read_ref_type(mut r: BinaryReader) -> RefType fails { WasmError } {
+    let off: u64 = r.original_position()
+    let b: u8 = r.read_u8()?
+    match b {
+        0x70u8 => .FuncRef,
+        0x6Fu8 => .ExternRef,
+        _ => fail WasmError.new(.InvalidEncoding, off, "invalid reference type byte"),
+    }
+}
+
+/// Read a WebAssembly `BlockType` (`0x40` empty, canonical single `ValType`, or non-negative `s33` type index).
+pub fn BinaryReader.read_block_type(mut r: BinaryReader) -> BlockType fails { WasmError } {
+    let off: u64 = r.original_position()
+    let b: u8 = r.peek_u8()?
+    if (b & 0x80u8) == 0u8 && (b & 0x40u8) != 0u8 {
+        if b == 0x40u8 {
+            let _ = r.read_u8()?
+            return .Empty
+        }
+        let vt: ValType = r.read_val_type()?
+        return .Value(vt)
+    }
+    let idx: i64 = r.read_var_i33()?
+    if idx < 0i64 || idx > 0xFFFF_FFFFi64 {
+        fail WasmError.new(.InvalidEncoding, off, "invalid block type index")
+    }
+    .FuncType(idx.to_u32())
+}
+
+/// Helper to clone a borrowed `[u8]` slice into an owned `Vec<u8>`.
+pub fn slice_to_vec(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len)
+    out.push_bytes(s)
+    out
+}

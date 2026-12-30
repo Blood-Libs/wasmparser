@@ -1,0 +1,583 @@
+/// WebAssembly 2.0 core value types, module section definitions, custom section ASTs
+/// (`name`, `producers`), and module inspection summary types.
+namespace wasmparser
+
+/// Standard WebAssembly binary section identifiers (`0..=12`).
+@derive(Copy, Eq, Show)
+pub enum SectionId {
+    Custom,
+    Type,
+    Import,
+    Function,
+    Table,
+    Memory,
+    Global,
+    Export,
+    Start,
+    Element,
+    Code,
+    Data,
+    DataCount,
+}
+
+/// Decode a raw section ID byte (`0..=12`) into a `SectionId`.
+pub fn SectionId.from_byte(b: u8) -> Option<SectionId> {
+    match b {
+        0u8 => .Some(.Custom),
+        1u8 => .Some(.Type),
+        2u8 => .Some(.Import),
+        3u8 => .Some(.Function),
+        4u8 => .Some(.Table),
+        5u8 => .Some(.Memory),
+        6u8 => .Some(.Global),
+        7u8 => .Some(.Export),
+        8u8 => .Some(.Start),
+        9u8 => .Some(.Element),
+        10u8 => .Some(.Code),
+        11u8 => .Some(.Data),
+        12u8 => .Some(.DataCount),
+        _ => .None,
+    }
+}
+
+/// Canonical numeric ID byte of a section (`0..=12`).
+pub fn SectionId.as_byte(id: SectionId) -> u8 {
+    match id {
+        .Custom => 0u8,
+        .Type => 1u8,
+        .Import => 2u8,
+        .Function => 3u8,
+        .Table => 4u8,
+        .Memory => 5u8,
+        .Global => 6u8,
+        .Export => 7u8,
+        .Start => 8u8,
+        .Element => 9u8,
+        .Code => 10u8,
+        .Data => 11u8,
+        .DataCount => 12u8,
+    }
+}
+
+/// Canonical ordering rank of a known section in WebAssembly 2.0.
+/// Note that `DataCount` (ID `12`) appears between `Element` (`9`) and `Code` (`10`).
+pub fn SectionId.order_rank(id: SectionId) -> u8 {
+    match id {
+        .Custom => 0u8,
+        .Type => 1u8,
+        .Import => 2u8,
+        .Function => 3u8,
+        .Table => 4u8,
+        .Memory => 5u8,
+        .Global => 6u8,
+        .Export => 7u8,
+        .Start => 8u8,
+        .Element => 9u8,
+        .DataCount => 10u8,
+        .Code => 11u8,
+        .Data => 12u8,
+    }
+}
+
+/// Reference types supported in WebAssembly 2.0 (`funcref` = `0x70`, `externref` = `0x6F`).
+@derive(Copy, Eq, Show)
+pub enum RefType {
+    FuncRef,
+    ExternRef,
+}
+
+/// Binary byte encoding of a `RefType`.
+pub fn RefType.as_byte(r: RefType) -> u8 {
+    match r {
+        .FuncRef => 0x70u8,
+        .ExternRef => 0x6Fu8,
+    }
+}
+
+/// WAT keyword for a `RefType` (`"funcref"` or `"externref"`).
+pub fn RefType.wat_name(r: RefType) -> str {
+    match r {
+        .FuncRef => "funcref",
+        .ExternRef => "externref",
+    }
+}
+
+/// Heap type keyword used in `ref.null <heaptype>` (`"func"` or `"extern"`).
+pub fn RefType.heap_wat_name(r: RefType) -> str {
+    match r {
+        .FuncRef => "func",
+        .ExternRef => "extern",
+    }
+}
+
+/// WebAssembly 2.0 value types (`i32`, `i64`, `f32`, `f64`, `v128`, `funcref`, `externref`).
+@derive(Copy, Eq, Show)
+pub enum ValType {
+    I32,
+    I64,
+    F32,
+    F64,
+    V128,
+    FuncRef,
+    ExternRef,
+}
+
+/// Decode a binary value type byte into `ValType`.
+pub fn ValType.from_byte(b: u8) -> Option<ValType> {
+    match b {
+        0x7Fu8 => .Some(.I32),
+        0x7Eu8 => .Some(.I64),
+        0x7Du8 => .Some(.F32),
+        0x7Cu8 => .Some(.F64),
+        0x7Bu8 => .Some(.V128),
+        0x70u8 => .Some(.FuncRef),
+        0x6Fu8 => .Some(.ExternRef),
+        _ => .None,
+    }
+}
+
+/// Binary byte encoding of a `ValType`.
+pub fn ValType.as_byte(t: ValType) -> u8 {
+    match t {
+        .I32 => 0x7Fu8,
+        .I64 => 0x7Eu8,
+        .F32 => 0x7Du8,
+        .F64 => 0x7Cu8,
+        .V128 => 0x7Bu8,
+        .FuncRef => 0x70u8,
+        .ExternRef => 0x6Fu8,
+    }
+}
+
+/// Whether this value type is a reference type (`funcref` or `externref`).
+pub fn ValType.is_ref(t: ValType) -> bool {
+    match t {
+        .FuncRef | .ExternRef => true,
+        _ => false,
+    }
+}
+
+/// Whether this value type is a numeric or vector type allowed in untyped `select`.
+pub fn ValType.is_num_or_vec(t: ValType) -> bool {
+    !t.is_ref()
+}
+
+/// Convert a `RefType` to the corresponding `ValType`.
+pub fn ValType.from_ref(r: RefType) -> ValType {
+    match r {
+        .FuncRef => .FuncRef,
+        .ExternRef => .ExternRef,
+    }
+}
+
+/// WAT mnemonic for a `ValType`.
+pub fn ValType.wat_name(t: ValType) -> str {
+    match t {
+        .I32 => "i32",
+        .I64 => "i64",
+        .F32 => "f32",
+        .F64 => "f64",
+        .V128 => "v128",
+        .FuncRef => "funcref",
+        .ExternRef => "externref",
+    }
+}
+
+/// Block signature immediate on `block`, `loop`, and `if` instructions.
+@derive(Copy, Eq, Show)
+pub enum BlockType {
+    /// `0x40`: consumes nothing and produces nothing (`[] -> []`).
+    Empty,
+    /// Inline single result type (`[] -> [t]`).
+    Value(ValType),
+    /// Index into the module's type section (`s33 >= 0`, multi-value).
+    FuncType(u32),
+}
+
+/// Multi-value function signature (`params -> results`).
+@derive(Eq, Show)
+pub struct FuncType {
+    pub params: Vec<ValType>,
+    pub results: Vec<ValType>,
+}
+
+/// Construct a `FuncType` from parameter and result lists.
+pub fn FuncType.new(move params: Vec<ValType>, move results: Vec<ValType>) -> FuncType {
+    FuncType { params, results }
+}
+
+/// Resizable limits shared by WebAssembly tables and linear memories.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub min: u64,
+    pub max: Option<u64>,
+    pub shared: bool = false,
+    pub memory64: bool = false,
+}
+
+/// Table type (element reference type + resizable limits).
+@derive(Copy, Eq, Show)
+pub struct TableType {
+    pub element_type: RefType,
+    pub limits: Limits,
+}
+
+/// Linear memory type (resizable limits + shared/memory64 flags).
+@derive(Copy, Eq, Show)
+pub struct MemoryType {
+    pub limits: Limits,
+}
+
+/// Index value type used for addressing a memory (`i32` for memory32, `i64` for memory64).
+pub fn MemoryType.index_type(m: MemoryType) -> ValType {
+    if m.limits.memory64 { .I64 } else { .I32 }
+}
+
+/// Index value type used for addressing a table (`i32` for table32, `i64` for table64).
+pub fn TableType.index_type(t: TableType) -> ValType {
+    if t.limits.memory64 { .I64 } else { .I32 }
+}
+
+/// Global variable type (value type + mutability flag).
+@derive(Copy, Eq, Show)
+pub struct GlobalType {
+    pub content_type: ValType,
+    pub mutable: bool,
+}
+
+/// External entity kind used in export descriptors and element segments.
+@derive(Copy, Eq, Show)
+pub enum ExternalKind {
+    Func,
+    Table,
+    Memory,
+    Global,
+}
+
+/// Decode an `ExternalKind` byte (`0x00..=0x03`).
+pub fn ExternalKind.from_byte(b: u8) -> Option<ExternalKind> {
+    match b {
+        0x00u8 => .Some(.Func),
+        0x01u8 => .Some(.Table),
+        0x02u8 => .Some(.Memory),
+        0x03u8 => .Some(.Global),
+        _ => .None,
+    }
+}
+
+/// Descriptor payload of an import entry.
+@derive(Copy, Eq, Show)
+pub enum ImportKind {
+    Func(u32),
+    Table(TableType),
+    Memory(MemoryType),
+    Global(GlobalType),
+}
+
+/// Module import entry (`module.name : kind`).
+@derive(Eq, Show)
+pub struct Import {
+    pub module: str,
+    pub name: str,
+    pub kind: ImportKind,
+}
+
+/// Module export entry (`name -> kind[index]`).
+@derive(Eq, Show)
+pub struct Export {
+    pub name: str,
+    pub kind: ExternalKind,
+    pub index: u32,
+}
+
+/// IEEE-754 binary32 immediate stored as raw `u32` bit pattern (preserving exact NaN payloads).
+@derive(Copy, Eq, Show)
+pub struct Ieee32 {
+    pub bits: u32,
+}
+
+/// Construct an `Ieee32` from an `f32`.
+@inline
+pub fn Ieee32.from_f32(v: f32) -> Ieee32 {
+    Ieee32 { bits: v.to_bits() }
+}
+
+/// Reinterpret the raw 32-bit pattern as an `f32`.
+@inline
+pub fn Ieee32.to_f32(v: Ieee32) -> f32 {
+    std.f32.from_bits(v.bits)
+}
+
+/// IEEE-754 binary64 immediate stored as raw `u64` bit pattern (preserving exact NaN payloads).
+@derive(Copy, Eq, Show)
+pub struct Ieee64 {
+    pub bits: u64,
+}
+
+/// Construct an `Ieee64` from an `f64`.
+@inline
+pub fn Ieee64.from_f64(v: f64) -> Ieee64 {
+    Ieee64 { bits: v.to_bits() }
+}
+
+/// Reinterpret the raw 64-bit pattern as an `f64`.
+@inline
+pub fn Ieee64.to_f64(v: Ieee64) -> f64 {
+    std.f64.from_bits(v.bits)
+}
+
+/// 128-bit SIMD vector immediate (`v128.const`) stored as 16 little-endian bytes.
+@derive(Copy, Eq, Show)
+pub struct V128 {
+    pub bytes: [u8; 16],
+}
+
+/// Construct a zeroed `V128`.
+pub fn V128.zero() -> V128 {
+    V128 { bytes: [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] }
+}
+
+/// Memory load/store immediate (`align = log2(alignment)`, `offset`, `memory` index).
+/// `max_align` records the instruction's natural `log2(byte_width)` for validation.
+@derive(Copy, Eq, Show)
+pub struct MemArg {
+    pub align: u8,
+    pub max_align: u8,
+    pub offset: u64,
+    pub memory: u32,
+}
+
+/// Branch table immediate (`br_table`): label targets followed by the default label.
+@derive(Eq, Show)
+pub struct BrTable {
+    pub targets: Vec<u32>,
+    pub default_target: u32,
+}
+
+/// Decoded constant expression (list of operators terminated by `End`, plus its source range).
+@derive(Eq, Show)
+pub struct ConstExpr {
+    pub ops: Vec<Operator>,
+    pub range: ByteRange,
+}
+
+/// Module-defined global variable (type + constant initializer expression).
+@derive(Eq, Show)
+pub struct GlobalDef {
+    pub ty: GlobalType,
+    pub init: ConstExpr,
+}
+
+/// Kind of element segment (active, passive, or declarative).
+@derive(Eq, Show)
+pub enum ElemKind {
+    Passive,
+    Active {
+        table_index: u32,
+        offset: ConstExpr,
+    },
+    Declared,
+}
+
+/// Items carried by an element segment: either function indices or constant expressions.
+@derive(Eq, Show)
+pub enum ElemItems {
+    Functions(Vec<u32>),
+    Expressions {
+        ty: RefType,
+        exprs: Vec<ConstExpr>,
+    },
+}
+
+/// Element segment from the Element section (supports all WASM 2.0 flags `0..=7`).
+@derive(Eq, Show)
+pub struct ElementSegment {
+    pub kind: ElemKind,
+    pub items: ElemItems,
+    pub range: ByteRange,
+}
+
+/// Kind of data segment (passive or active with memory index and offset expression).
+@derive(Eq, Show)
+pub enum DataKind {
+    Passive,
+    Active {
+        memory_index: u32,
+        offset: ConstExpr,
+    },
+}
+
+/// Data segment from the Data section (supports flags `0`, `1`, `2`).
+@derive(Eq, Show)
+pub struct DataSegment {
+    pub kind: DataKind,
+    pub data: Vec<u8>,
+    pub range: ByteRange,
+}
+
+/// Local variable run declaration `(count, val_type)` in a function body.
+@derive(Copy, Eq, Show)
+pub struct LocalDecl {
+    pub count: u32,
+    pub ty: ValType,
+}
+
+/// Decoded function body from the Code section.
+@derive(Eq, Show)
+pub struct FunctionBody {
+    pub locals: Vec<LocalDecl>,
+    pub operators: Vec<Operator>,
+    pub range: ByteRange,
+    pub body_size: u32,
+}
+
+/// Raw custom section (`id = 0`) storing its UTF-8 name, payload bytes, and byte range.
+@derive(Eq, Show)
+pub struct CustomSection {
+    pub name: str,
+    pub data: Vec<u8>,
+    pub range: ByteRange,
+}
+
+/// Single `(index, name)` entry in a `name` custom section map.
+@derive(Eq, Show)
+pub struct NameEntry {
+    pub index: u32,
+    pub name: str,
+}
+
+/// Indirect `(owner_index, entries)` mapping in a `name` custom section (e.g., locals per function).
+@derive(Eq, Show)
+pub struct IndirectNameEntry {
+    pub index: u32,
+    pub names: Vec<NameEntry>,
+}
+
+/// Decoded WebAssembly `name` custom section (module, function, local, label, type, table,
+/// memory, global, element, and data names).
+@derive(Eq, Show)
+pub struct NameSection {
+    pub module_name: Option<str>,
+    pub function_names: Vec<NameEntry>,
+    pub local_names: Vec<IndirectNameEntry>,
+    pub label_names: Vec<IndirectNameEntry>,
+    pub type_names: Vec<NameEntry>,
+    pub table_names: Vec<NameEntry>,
+    pub memory_names: Vec<NameEntry>,
+    pub global_names: Vec<NameEntry>,
+    pub element_names: Vec<NameEntry>,
+    pub data_names: Vec<NameEntry>,
+}
+
+/// Construct an empty `NameSection`.
+pub fn NameSection.empty() -> NameSection {
+    NameSection {
+        module_name: .None,
+        function_names: [],
+        local_names: [],
+        label_names: [],
+        type_names: [],
+        table_names: [],
+        memory_names: [],
+        global_names: [],
+        element_names: [],
+        data_names: [],
+    }
+}
+
+/// Single `(name, version)` entry inside a `producers` custom section field.
+@derive(Eq, Show)
+pub struct ProducersValue {
+    pub name: str,
+    pub version: str,
+}
+
+/// Named field (`language`, `processed-by`, or `sdk`) inside a `producers` custom section.
+@derive(Eq, Show)
+pub struct ProducersField {
+    pub name: str,
+    pub values: Vec<ProducersValue>,
+}
+
+/// Decoded `producers` custom section.
+@derive(Eq, Show)
+pub struct ProducersSection {
+    pub fields: Vec<ProducersField>,
+}
+
+/// Complete decoded WebAssembly 2.0 core module.
+@derive(Eq, Show)
+pub struct Module {
+    pub version: u32,
+    pub types: Vec<FuncType>,
+    pub imports: Vec<Import>,
+    pub functions: Vec<u32>,
+    pub tables: Vec<TableType>,
+    pub memories: Vec<MemoryType>,
+    pub globals: Vec<GlobalDef>,
+    pub exports: Vec<Export>,
+    pub start: Option<u32>,
+    pub elements: Vec<ElementSegment>,
+    pub data_count: Option<u32>,
+    pub codes: Vec<FunctionBody>,
+    pub datas: Vec<DataSegment>,
+    pub custom_sections: Vec<CustomSection>,
+    pub names: Option<NameSection>,
+    pub producers: Option<ProducersSection>,
+    pub section_count: u32,
+}
+
+/// Construct an empty `Module` (version 1).
+pub fn Module.empty() -> Module {
+    Module {
+        version: WASM_VERSION_1,
+        types: [],
+        imports: [],
+        functions: [],
+        tables: [],
+        memories: [],
+        globals: [],
+        exports: [],
+        start: .None,
+        elements: [],
+        data_count: .None,
+        codes: [],
+        datas: [],
+        custom_sections: [],
+        names: .None,
+        producers: .None,
+        section_count: 0u32,
+    }
+}
+
+/// High-level audit and statistics summary of a WebAssembly module.
+@derive(Eq, Show)
+pub struct ModuleSummary {
+    pub version: u32,
+    pub section_count: u32,
+    pub custom_section_count: u32,
+    pub type_count: u32,
+    pub import_count: u32,
+    pub imported_func_count: u32,
+    pub imported_table_count: u32,
+    pub imported_memory_count: u32,
+    pub imported_global_count: u32,
+    pub defined_func_count: u32,
+    pub table_count: u32,
+    pub memory_count: u32,
+    pub global_count: u32,
+    pub export_count: u32,
+    pub has_start: bool,
+    pub element_count: u32,
+    pub data_count: u32,
+    pub has_data_count_section: bool,
+    pub total_instructions: u64,
+    pub total_code_bytes: u64,
+    pub total_data_bytes: u64,
+    pub total_custom_bytes: u64,
+    pub has_name_section: bool,
+    pub has_producers_section: bool,
+    pub module_name: Option<str>,
+    pub uses_simd: bool,
+    pub uses_bulk_memory: bool,
+}

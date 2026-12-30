@@ -1,0 +1,1472 @@
+/// Full WebAssembly 2.0 module and function-body validator implementing the WebAssembly
+/// specification's polymorphic operand-stack type-checking algorithm, index-space validation,
+/// memory alignment checks, global mutability, constant expression verification, `DataCount`
+/// consistency, `ref.func` declaration checking, and configurable `WasmFeatures` / `WasmLimits`.
+namespace wasmparser
+
+/// Operand type on the validation stack (`Unknown` represents the polymorphic bottom type
+/// produced after `unreachable`, `br`, `br_table`, or `return`).
+@derive(Copy, Eq, Show)
+priv enum OperandType {
+    Unknown,
+    Known(ValType),
+}
+
+/// Control frame on the validator's control stack.
+priv struct ValidationFrame {
+    priv kind: ControlFrameKind,
+    priv start_types: Vec<ValType>,
+    priv end_types: Vec<ValType>,
+    priv height: u64,
+    priv unreachable: bool,
+}
+
+/// Resolved module index spaces assembled prior to validating function bodies.
+priv struct ModuleContext {
+    priv types: Vec<FuncType>,
+    priv funcs: Vec<u32>,
+    priv tables: Vec<TableType>,
+    priv memories: Vec<MemoryType>,
+    priv globals: Vec<GlobalType>,
+    priv elem_types: Vec<RefType>,
+    priv data_count: Option<u32>,
+    priv num_imported_globals: u32,
+    priv declared_funcs: Vec<bool>,
+    priv features: WasmFeatures,
+    priv limits: WasmLimits,
+}
+
+/// WebAssembly 2.0 module validator with configurable `WasmFeatures` and `WasmLimits`.
+@derive(Eq, Show)
+pub struct Validator {
+    pub features: WasmFeatures,
+    pub limits: WasmLimits,
+}
+
+/// Create a `Validator` with default WebAssembly 2.0 features and engine-aligned limits.
+pub fn Validator.new() -> Validator {
+    Validator {
+        features: WasmFeatures.wasm2(),
+        limits: WasmLimits.default_limits(),
+    }
+}
+
+/// Create a `Validator` with custom `WasmFeatures` and default `WasmLimits`.
+pub fn Validator.with_features(features: WasmFeatures) -> Validator {
+    Validator {
+        features,
+        limits: WasmLimits.default_limits(),
+    }
+}
+
+/// Create a `Validator` with custom `WasmLimits` and default WebAssembly 2.0 features.
+pub fn Validator.with_limits(limits: WasmLimits) -> Validator {
+    Validator {
+        features: WasmFeatures.wasm2(),
+        limits: limits.clone(),
+    }
+}
+
+/// Create a `Validator` with explicit `WasmFeatures` and `WasmLimits`.
+pub fn Validator.with_config(features: WasmFeatures, limits: WasmLimits) -> Validator {
+    Validator { features, limits: limits.clone() }
+}
+
+/// Parse and validate a WebAssembly binary in one step using default WebAssembly 2.0 rules.
+pub fn validate(bytes: [u8]) -> Module fails { WasmError } {
+    let v: Validator = Validator.new()
+    v.validate(bytes)?
+}
+
+/// Parse and validate a WebAssembly binary according to this `Validator`'s features and limits,
+/// returning the validated `Module`.
+pub fn Validator.validate(v: Validator, bytes: [u8]) -> Module fails { WasmError } {
+    let m: Module = parse_module_with_limits(bytes, v.limits)?
+    v.validate_module(m)?
+    m
+}
+
+priv fn check_val_type_enabled(vt: ValType, features: WasmFeatures, off: u64) fails { WasmError } {
+    match vt {
+        .V128 => {
+            if !features.simd {
+                fail WasmError.new(.FeatureDisabled, off, "v128 type requires SIMD feature")
+            }
+        }
+        .FuncRef | .ExternRef => {
+            if !features.reference_types {
+                fail WasmError.new(.FeatureDisabled, off, "reference types require reference-types feature")
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_table_type(tt: TableType, features: WasmFeatures, off: u64) fails { WasmError } {
+    if tt.element_type == .ExternRef && !features.reference_types {
+        fail WasmError.new(.FeatureDisabled, off, "externref table requires reference-types feature")
+    }
+    if tt.limits.memory64 && !features.memory64 {
+        fail WasmError.new(.FeatureDisabled, off, "64-bit table limits require memory64 feature")
+    }
+    if !tt.limits.memory64 && tt.limits.min > 0xFFFF_FFFFu64 {
+        fail WasmError.new(.InvalidLimits, off, "32-bit table minimum exceeds u32 max")
+    }
+    if tt.limits.max is .Some(mx) {
+        if !tt.limits.memory64 && mx > 0xFFFF_FFFFu64 {
+            fail WasmError.new(.InvalidLimits, off, "32-bit table maximum exceeds u32 max")
+        }
+        if tt.limits.min > mx {
+            fail WasmError.new(.InvalidLimits, off, "table size minimum must not be greater than maximum")
+        }
+    }
+}
+
+priv fn check_memory_type(mt: MemoryType, features: WasmFeatures, off: u64) fails { WasmError } {
+    if mt.limits.memory64 && !features.memory64 {
+        fail WasmError.new(.FeatureDisabled, off, "memory64 requires memory64 feature")
+    }
+    if mt.limits.shared {
+        if !features.threads {
+            fail WasmError.new(.FeatureDisabled, off, "shared memory requires threads feature")
+        }
+        if mt.limits.max.is_none() {
+            fail WasmError.new(.InvalidLimits, off, "shared memory must specify a maximum size")
+        }
+    }
+    let page_cap: u64 = if mt.limits.memory64 { MAX_MEMORY64_PAGES } else { MAX_MEMORY32_PAGES }
+    if mt.limits.min > page_cap {
+        fail WasmError.new(.InvalidLimits, off, "memory initial size exceeds maximum page count")
+    }
+    if mt.limits.max is .Some(mx) {
+        if mx > page_cap {
+            fail WasmError.new(.InvalidLimits, off, "memory maximum size exceeds maximum page count")
+        }
+        if mt.limits.min > mx {
+            fail WasmError.new(.InvalidLimits, off, "memory size minimum must not be greater than maximum")
+        }
+    }
+}
+
+priv fn mark_declared_func(mut ctx: ModuleContext, func_idx: u32, off: u64) fails { WasmError } {
+    let i: u64 = func_idx.to_u64()
+    if i >= ctx.funcs.len() {
+        fail WasmError.new(.IndexOutOfBounds, off, "function index out of bounds")
+    }
+    if i < ctx.declared_funcs.len() {
+        let _ = std.Vec.replace(mut ctx.declared_funcs, i, true) catch { NotFound {} => false }
+    }
+}
+
+/// Validate a constant expression (`Global` initializer, `Element` offset/item, or `Data` offset)
+/// expecting a single result of type `expected`. When `record_refs` is true, any `ref.func`
+/// encountered is recorded as declared in `ctx.declared_funcs`.
+priv fn validate_const_expr(
+    mut ctx: ModuleContext,
+    expr: ConstExpr,
+    expected: ValType,
+    record_refs: bool,
+) fails { WasmError } {
+    let off: u64 = expr.range.start
+    let stack: Vec<ValType> = []
+    let saw_end: bool = false
+
+    for op in expr.ops {
+        if saw_end {
+            fail WasmError.new(.InvalidConstExpr, off, "trailing operators after end in constant expression")
+        }
+        match op {
+            .I32Const(_) => stack.push(.I32),
+            .I64Const(_) => stack.push(.I64),
+            .F32Const(_) => stack.push(.F32),
+            .F64Const(_) => stack.push(.F64),
+            .V128Const(_) => {
+                if !ctx.features.simd {
+                    fail WasmError.new(.FeatureDisabled, off, "v128.const requires SIMD feature")
+                }
+                stack.push(.V128)
+            }
+            .RefNull(r) => {
+                if !ctx.features.reference_types {
+                    fail WasmError.new(.FeatureDisabled, off, "ref.null requires reference-types feature")
+                }
+                stack.push(ValType.from_ref(r))
+            }
+            .RefFunc(fidx) => {
+                if !ctx.features.reference_types {
+                    fail WasmError.new(.FeatureDisabled, off, "ref.func requires reference-types feature")
+                }
+                if fidx.to_u64() >= ctx.funcs.len() {
+                    fail WasmError.new(.IndexOutOfBounds, off, "ref.func index out of bounds in constant expression")
+                }
+                if record_refs {
+                    mark_declared_func(mut ctx, fidx, off)?
+                }
+                stack.push(.FuncRef)
+            }
+            .GlobalGet(gidx) => {
+                if gidx.to_u64() >= ctx.globals.len() {
+                    fail WasmError.new(.IndexOutOfBounds, off, "global index out of bounds in constant expression")
+                }
+                if gidx >= ctx.num_imported_globals {
+                    fail WasmError.new(.InvalidConstExpr, off, "constant expression global.get must reference an imported global")
+                }
+                let g: GlobalType = ctx.globals[gidx.to_u64()]
+                if g.mutable {
+                    fail WasmError.new(.ImmutableGlobal, off, "constant expression global.get cannot reference a mutable global")
+                }
+                stack.push(g.content_type)
+            }
+            .End => saw_end = true,
+            _ => fail WasmError.new(.InvalidConstExpr, off, "non-constant instruction in constant expression"),
+        }
+    }
+
+    if !saw_end {
+        fail WasmError.new(.ControlFlowMismatch, off, "constant expression missing terminating end")
+    }
+    if stack.len() != 1u64 {
+        fail WasmError.new(.TypeMismatch, off, "constant expression must produce exactly one value")
+    }
+    if stack[0u64] != expected {
+        fail WasmError.new(.TypeMismatch, off, "constant expression type mismatch")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Polymorphic Operand-Stack & Control-Stack Type Checker (WASM 2.0 Appendix A)
+// ---------------------------------------------------------------------------
+
+priv struct FuncValidator {
+    priv operands: Vec<OperandType>,
+    priv ctrl: Vec<ValidationFrame>,
+    priv locals: Vec<ValType>,
+    priv off: u64,
+}
+
+priv fn FuncValidator.new(move locals: Vec<ValType>, results: [ValType], off: u64) -> FuncValidator {
+    let end_tys: Vec<ValType> = Vec.with_capacity<ValType>(results.len)
+    for t in results {
+        end_tys.push(t)
+    }
+    let root: ValidationFrame = ValidationFrame {
+        kind: .Function,
+        start_types: [],
+        end_types: end_tys,
+        height: 0u64,
+        unreachable: false,
+    }
+    let ctrl: Vec<ValidationFrame> = [move root]
+    FuncValidator { operands: [], ctrl, locals, off }
+}
+
+priv fn FuncValidator.push_known(mut fv: FuncValidator, t: ValType) {
+    fv.operands.push(.Known(t))
+}
+
+priv fn FuncValidator.push_operand(mut fv: FuncValidator, opd: OperandType) {
+    fv.operands.push(opd)
+}
+
+priv fn FuncValidator.push_types(mut fv: FuncValidator, tys: [ValType]) {
+    for t in tys {
+        fv.operands.push(.Known(t))
+    }
+}
+
+priv fn FuncValidator.pop_any(mut fv: FuncValidator) -> OperandType fails { WasmError } {
+    if fv.ctrl.is_empty() {
+        fail WasmError.new(.ControlFlowMismatch, fv.off, "control stack underflow")
+    }
+    let top_idx: u64 = fv.ctrl.len() - 1u64
+    let frame_height: u64 = fv.ctrl[top_idx].height
+    let frame_unreach: bool = fv.ctrl[top_idx].unreachable
+    if fv.operands.len() == frame_height {
+        if frame_unreach {
+            return .Unknown
+        }
+        fail WasmError.new(.TypeMismatch, fv.off, "operand stack underflow")
+    }
+    fv.operands.pop() catch {
+        NotFound {} => fail WasmError.new(.TypeMismatch, fv.off, "operand stack underflow"),
+    }
+}
+
+priv fn FuncValidator.pop_expect(mut fv: FuncValidator, expected: ValType) -> OperandType fails { WasmError } {
+    let actual: OperandType = fv.pop_any()?
+    match actual {
+        .Unknown => .Known(expected),
+        .Known(t) => {
+            if t != expected {
+                fail WasmError.new(.TypeMismatch, fv.off, "type mismatch on operand stack")
+            }
+            .Known(t)
+        }
+    }
+}
+
+/// Pop types in reverse order (last element is top of stack) per WebAssembly spec Appendix A.
+priv fn FuncValidator.pop_types(mut fv: FuncValidator, tys: [ValType]) fails { WasmError } {
+    let i: u64 = tys.len
+    while i > 0u64 {
+        i -= 1u64
+        let _ = fv.pop_expect(tys[i])?
+    }
+}
+
+/// Pop types in reverse order while preserving `.Unknown` vs `.Known` entries for `br_table`
+/// polymorphic target checking.
+priv fn FuncValidator.pop_types_preserving(mut fv: FuncValidator, tys: [ValType]) -> Vec<OperandType> fails { WasmError } {
+    let popped: Vec<OperandType> = Vec.with_capacity<OperandType>(tys.len)
+    let i: u64 = tys.len
+    while i > 0u64 {
+        i -= 1u64
+        let actual: OperandType = fv.pop_any()?
+        if actual is .Known(t) {
+            if t != tys[i] {
+                fail WasmError.new(.TypeMismatch, fv.off, "type mismatch on operand stack")
+            }
+        }
+        popped.push(actual)
+    }
+    // Reverse back into bottom-to-top order
+    let out: Vec<OperandType> = Vec.with_capacity<OperandType>(popped.len())
+    let j: u64 = popped.len()
+    while j > 0u64 {
+        j -= 1u64
+        out.push(popped[j])
+    }
+    out
+}
+
+priv fn FuncValidator.mark_unreachable(mut fv: FuncValidator) fails { WasmError } {
+    if fv.ctrl.is_empty() {
+        fail WasmError.new(.ControlFlowMismatch, fv.off, "control stack underflow")
+    }
+    let top_idx: u64 = fv.ctrl.len() - 1u64
+    let frame_height: u64 = fv.ctrl[top_idx].height
+    fv.operands.truncate(frame_height)
+    fv.ctrl[top_idx].unreachable = true
+}
+
+priv fn FuncValidator.push_ctrl(
+    mut fv: FuncValidator,
+    kind: ControlFrameKind,
+    move start_types: Vec<ValType>,
+    move end_types: Vec<ValType>,
+) {
+    let height: u64 = fv.operands.len()
+    let param_copy: Vec<ValType> = start_types.clone()
+    let frame: ValidationFrame = ValidationFrame {
+        kind,
+        start_types,
+        end_types,
+        height,
+        unreachable: false,
+    }
+    fv.ctrl.push(move frame)
+    fv.push_types(param_copy.view_of())
+}
+
+priv fn FuncValidator.pop_ctrl(mut fv: FuncValidator) -> ValidationFrame fails { WasmError } {
+    if fv.ctrl.is_empty() {
+        fail WasmError.new(.ControlFlowMismatch, fv.off, "control stack underflow")
+    }
+    let top_idx: u64 = fv.ctrl.len() - 1u64
+    let end_tys: Vec<ValType> = fv.ctrl[top_idx].end_types.clone()
+    let height: u64 = fv.ctrl[top_idx].height
+    fv.pop_types(end_tys.view_of())?
+    if fv.operands.len() != height {
+        fail WasmError.new(.TypeMismatch, fv.off, "values remaining on operand stack at end of block")
+    }
+    fv.ctrl.pop() catch {
+        NotFound {} => fail WasmError.new(.ControlFlowMismatch, fv.off, "control stack underflow"),
+    }
+}
+
+priv fn FuncValidator.label_types(fv: FuncValidator, depth: u32) -> Vec<ValType> fails { WasmError } {
+    let d: u64 = depth.to_u64()
+    if d >= fv.ctrl.len() {
+        fail WasmError.new(.IndexOutOfBounds, fv.off, "branch label depth out of bounds")
+    }
+    let idx: u64 = fv.ctrl.len() - 1u64 - d
+    if fv.ctrl[idx].kind == .Loop {
+        fv.ctrl[idx].start_types.clone()
+    } else {
+        fv.ctrl[idx].end_types.clone()
+    }
+}
+
+priv fn resolve_block_type(
+    ctx: ModuleContext,
+    bt: BlockType,
+    off: u64,
+) -> (Vec<ValType>, Vec<ValType>) fails { WasmError } {
+    match bt {
+        .Empty => ([], []),
+        .Value(vt) => {
+            check_val_type_enabled(vt, ctx.features, off)?
+            ([], [vt])
+        }
+        .FuncType(idx) => {
+            if !ctx.features.multi_value {
+                fail WasmError.new(.FeatureDisabled, off, "indexed block type requires multi-value feature")
+            }
+            if idx.to_u64() >= ctx.types.len() {
+                fail WasmError.new(.IndexOutOfBounds, off, "block type index out of bounds")
+            }
+            (ctx.types[idx.to_u64()].params.clone(), ctx.types[idx.to_u64()].results.clone())
+        }
+    }
+}
+
+priv fn check_memarg(ctx: ModuleContext, ma: MemArg, off: u64) -> ValType fails { WasmError } {
+    if ma.memory.to_u64() >= ctx.memories.len() {
+        fail WasmError.new(.IndexOutOfBounds, off, "memory index out of bounds")
+    }
+    if ma.align > ma.max_align {
+        fail WasmError.new(.InvalidAlignment, off, "alignment must not be larger than natural alignment")
+    }
+    let mt: MemoryType = ctx.memories[ma.memory.to_u64()]
+    if !mt.limits.memory64 && ma.offset > 0xFFFF_FFFFu64 {
+        fail WasmError.new(.InvalidAlignment, off, "memory32 offset exceeds u32 max")
+    }
+    mt.index_type()
+}
+
+priv fn check_lane(lane: u8, max: u8, off: u64) fails { WasmError } {
+    if lane >= max {
+        fail WasmError.new(.IndexOutOfBounds, off, "SIMD lane index out of bounds")
+    }
+}
+
+priv fn check_unary(mut fv: FuncValidator, arg: ValType, ret: ValType) fails { WasmError } {
+    let _ = fv.pop_expect(arg)?
+    fv.push_known(ret)
+}
+
+priv fn check_binary(mut fv: FuncValidator, arg: ValType, ret: ValType) fails { WasmError } {
+    let _ = fv.pop_expect(arg)?
+    let _ = fv.pop_expect(arg)?
+    fv.push_known(ret)
+}
+
+priv fn check_load(mut fv: FuncValidator, ctx: ModuleContext, ma: MemArg, ret: ValType) fails { WasmError } {
+    let addr_ty: ValType = check_memarg(ctx, ma, fv.off)?
+    let _ = fv.pop_expect(addr_ty)?
+    fv.push_known(ret)
+}
+
+priv fn check_store(mut fv: FuncValidator, ctx: ModuleContext, ma: MemArg, val_ty: ValType) fails { WasmError } {
+    let addr_ty: ValType = check_memarg(ctx, ma, fv.off)?
+    let _ = fv.pop_expect(val_ty)?
+    let _ = fv.pop_expect(addr_ty)?
+}
+
+priv fn check_simd_load_lane(mut fv: FuncValidator, ctx: ModuleContext, ma: MemArg, lane: u8, max_lane: u8) fails { WasmError } {
+    if !ctx.features.simd {
+        fail WasmError.new(.FeatureDisabled, fv.off, "SIMD instruction requires SIMD feature")
+    }
+    let addr_ty: ValType = check_memarg(ctx, ma, fv.off)?
+    check_lane(lane, max_lane, fv.off)?
+    let _ = fv.pop_expect(.V128)?
+    let _ = fv.pop_expect(addr_ty)?
+    fv.push_known(.V128)
+}
+
+priv fn check_simd_store_lane(mut fv: FuncValidator, ctx: ModuleContext, ma: MemArg, lane: u8, max_lane: u8) fails { WasmError } {
+    if !ctx.features.simd {
+        fail WasmError.new(.FeatureDisabled, fv.off, "SIMD instruction requires SIMD feature")
+    }
+    let addr_ty: ValType = check_memarg(ctx, ma, fv.off)?
+    check_lane(lane, max_lane, fv.off)?
+    let _ = fv.pop_expect(.V128)?
+    let _ = fv.pop_expect(addr_ty)?
+}
+
+priv fn validate_operator(mut fv: FuncValidator, ctx: ModuleContext, op: Operator) fails { WasmError } {
+    if fv.ctrl.is_empty() {
+        fail WasmError.new(.ControlFlowMismatch, fv.off, "operators after end of function")
+    }
+    match op {
+        // Control
+        .Unreachable => fv.mark_unreachable()?,
+        .Nop => {}
+        .Block(bt) => {
+            let (params, results): (Vec<ValType>, Vec<ValType>) = resolve_block_type(ctx, bt, fv.off)?
+            fv.pop_types(params.view_of())?
+            fv.push_ctrl(.Block, move params, move results)
+        }
+        .Loop(bt) => {
+            let (params, results): (Vec<ValType>, Vec<ValType>) = resolve_block_type(ctx, bt, fv.off)?
+            fv.pop_types(params.view_of())?
+            fv.push_ctrl(.Loop, move params, move results)
+        }
+        .If(bt) => {
+            let (params, results): (Vec<ValType>, Vec<ValType>) = resolve_block_type(ctx, bt, fv.off)?
+            let _ = fv.pop_expect(.I32)?
+            fv.pop_types(params.view_of())?
+            fv.push_ctrl(.If, move params, move results)
+        }
+        .Else => {
+            let frame: ValidationFrame = fv.pop_ctrl()?
+            if frame.kind != .If {
+                fail WasmError.new(.ControlFlowMismatch, fv.off, "else without matching if")
+            }
+            fv.push_ctrl(.Else, move frame.start_types, move frame.end_types)
+        }
+        .End => {
+            let frame: ValidationFrame = fv.pop_ctrl()?
+            if frame.kind == .If {
+                if frame.start_types != frame.end_types {
+                    fail WasmError.new(.TypeMismatch, fv.off, "if without else must have identical parameter and result types")
+                }
+            }
+            if !fv.ctrl.is_empty() {
+                fv.push_types(frame.end_types.view_of())
+            }
+        }
+        .Br(depth) => {
+            let lbl: Vec<ValType> = fv.label_types(depth)?
+            fv.pop_types(lbl.view_of())?
+            fv.mark_unreachable()?
+        }
+        .BrIf(depth) => {
+            let _ = fv.pop_expect(.I32)?
+            let lbl: Vec<ValType> = fv.label_types(depth)?
+            fv.pop_types(lbl.view_of())?
+            fv.push_types(lbl.view_of())
+        }
+        .BrTable(bt) => {
+            let _ = fv.pop_expect(.I32)?
+            let def_tys: Vec<ValType> = fv.label_types(bt.default_target)?
+            let arity: u64 = def_tys.len()
+            for target in bt.targets {
+                let t_tys: Vec<ValType> = fv.label_types(target)?
+                if t_tys.len() != arity {
+                    fail WasmError.new(.TypeMismatch, fv.off, "br_table target label arity mismatch")
+                }
+                let popped: Vec<OperandType> = fv.pop_types_preserving(t_tys.view_of())?
+                for opd in popped {
+                    fv.push_operand(opd)
+                }
+            }
+            fv.pop_types(def_tys.view_of())?
+            fv.mark_unreachable()?
+        }
+        .Return => {
+            let ret_tys: Vec<ValType> = fv.ctrl[0u64].end_types.clone()
+            fv.pop_types(ret_tys.view_of())?
+            fv.mark_unreachable()?
+        }
+        .Call(func_idx) => {
+            if func_idx.to_u64() >= ctx.funcs.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "call function index out of bounds")
+            }
+            let ty_idx: u32 = ctx.funcs[func_idx.to_u64()]
+            let ft_params: Vec<ValType> = ctx.types[ty_idx.to_u64()].params.clone()
+            let ft_results: Vec<ValType> = ctx.types[ty_idx.to_u64()].results.clone()
+            fv.pop_types(ft_params.view_of())?
+            fv.push_types(ft_results.view_of())
+        }
+        .CallIndirect { type_index, table_index } => {
+            if table_index != 0u32 && !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "non-zero table index in call_indirect requires reference-types")
+            }
+            if table_index.to_u64() >= ctx.tables.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "call_indirect table index out of bounds")
+            }
+            let tbl: TableType = ctx.tables[table_index.to_u64()]
+            if tbl.element_type != .FuncRef {
+                fail WasmError.new(.TypeMismatch, fv.off, "call_indirect table must have funcref element type")
+            }
+            if type_index.to_u64() >= ctx.types.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "call_indirect type index out of bounds")
+            }
+            let _ = fv.pop_expect(tbl.index_type())?
+            let ft_params: Vec<ValType> = ctx.types[type_index.to_u64()].params.clone()
+            let ft_results: Vec<ValType> = ctx.types[type_index.to_u64()].results.clone()
+            fv.pop_types(ft_params.view_of())?
+            fv.push_types(ft_results.view_of())
+        }
+
+        // Parametric
+        .Drop => {
+            let _ = fv.pop_any()?
+        }
+        .Select => {
+            let _ = fv.pop_expect(.I32)?
+            let t1: OperandType = fv.pop_any()?
+            let t2: OperandType = fv.pop_any()?
+            if t1 is .Known(v1) {
+                if !v1.is_num_or_vec() {
+                    fail WasmError.new(.TypeMismatch, fv.off, "untyped select only supports numeric and vector types")
+                }
+            }
+            if t2 is .Known(v2) {
+                if !v2.is_num_or_vec() {
+                    fail WasmError.new(.TypeMismatch, fv.off, "untyped select only supports numeric and vector types")
+                }
+            }
+            match (t1, t2) {
+                (.Known(v1), .Known(v2)) => {
+                    if v1 != v2 {
+                        fail WasmError.new(.TypeMismatch, fv.off, "select operand type mismatch")
+                    }
+                    fv.push_known(v1)
+                }
+                (.Known(v1), .Unknown) => fv.push_known(v1),
+                (.Unknown, .Known(v2)) => fv.push_known(v2),
+                (.Unknown, .Unknown) => fv.push_operand(.Unknown),
+            }
+        }
+        .TypedSelect(tys) => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "typed select requires reference-types feature")
+            }
+            if tys.len() != 1u64 {
+                fail WasmError.new(.TypeMismatch, fv.off, "typed select must have exactly one result type")
+            }
+            let vt: ValType = tys[0u64]
+            check_val_type_enabled(vt, ctx.features, fv.off)?
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(vt)?
+            let _ = fv.pop_expect(vt)?
+            fv.push_known(vt)
+        }
+
+        // Variable
+        .LocalGet(idx) => {
+            if idx.to_u64() >= fv.locals.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "local.get index out of bounds")
+            }
+            fv.push_known(fv.locals[idx.to_u64()])
+        }
+        .LocalSet(idx) => {
+            if idx.to_u64() >= fv.locals.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "local.set index out of bounds")
+            }
+            let _ = fv.pop_expect(fv.locals[idx.to_u64()])?
+        }
+        .LocalTee(idx) => {
+            if idx.to_u64() >= fv.locals.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "local.tee index out of bounds")
+            }
+            let lt: ValType = fv.locals[idx.to_u64()]
+            let _ = fv.pop_expect(lt)?
+            fv.push_known(lt)
+        }
+        .GlobalGet(idx) => {
+            if idx.to_u64() >= ctx.globals.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "global.get index out of bounds")
+            }
+            fv.push_known(ctx.globals[idx.to_u64()].content_type)
+        }
+        .GlobalSet(idx) => {
+            if idx.to_u64() >= ctx.globals.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "global.set index out of bounds")
+            }
+            let g: GlobalType = ctx.globals[idx.to_u64()]
+            if !g.mutable {
+                fail WasmError.new(.ImmutableGlobal, fv.off, "global.set cannot modify immutable global")
+            }
+            let _ = fv.pop_expect(g.content_type)?
+        }
+
+        // Table
+        .TableGet(idx) => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "table.get requires reference-types feature")
+            }
+            if idx.to_u64() >= ctx.tables.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "table.get index out of bounds")
+            }
+            let tbl: TableType = ctx.tables[idx.to_u64()]
+            let _ = fv.pop_expect(tbl.index_type())?
+            fv.push_known(ValType.from_ref(tbl.element_type))
+        }
+        .TableSet(idx) => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "table.set requires reference-types feature")
+            }
+            if idx.to_u64() >= ctx.tables.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "table.set index out of bounds")
+            }
+            let tbl: TableType = ctx.tables[idx.to_u64()]
+            let _ = fv.pop_expect(ValType.from_ref(tbl.element_type))?
+            let _ = fv.pop_expect(tbl.index_type())?
+        }
+
+        // Memory loads & stores
+        .I32Load(ma) | .I32Load8S(ma) | .I32Load8U(ma) | .I32Load16S(ma) | .I32Load16U(ma) =>
+            check_load(mut fv, ctx, ma, .I32)?,
+        .I64Load(ma)
+        | .I64Load8S(ma)
+        | .I64Load8U(ma)
+        | .I64Load16S(ma)
+        | .I64Load16U(ma)
+        | .I64Load32S(ma)
+        | .I64Load32U(ma) => check_load(mut fv, ctx, ma, .I64)?,
+        .F32Load(ma) => check_load(mut fv, ctx, ma, .F32)?,
+        .F64Load(ma) => check_load(mut fv, ctx, ma, .F64)?,
+        .I32Store(ma) | .I32Store8(ma) | .I32Store16(ma) => check_store(mut fv, ctx, ma, .I32)?,
+        .I64Store(ma) | .I64Store8(ma) | .I64Store16(ma) | .I64Store32(ma) => check_store(mut fv, ctx, ma, .I64)?,
+        .F32Store(ma) => check_store(mut fv, ctx, ma, .F32)?,
+        .F64Store(ma) => check_store(mut fv, ctx, ma, .F64)?,
+        .MemorySize(mem) => {
+            if mem.to_u64() >= ctx.memories.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "memory.size index out of bounds")
+            }
+            fv.push_known(ctx.memories[mem.to_u64()].index_type())
+        }
+        .MemoryGrow(mem) => {
+            if mem.to_u64() >= ctx.memories.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "memory.grow index out of bounds")
+            }
+            let idx_ty: ValType = ctx.memories[mem.to_u64()].index_type()
+            check_unary(mut fv, idx_ty, idx_ty)?
+        }
+
+        // Constants
+        .I32Const(_) => fv.push_known(.I32),
+        .I64Const(_) => fv.push_known(.I64),
+        .F32Const(_) => fv.push_known(.F32),
+        .F64Const(_) => fv.push_known(.F64),
+
+        // Comparisons
+        .I32Eqz => check_unary(mut fv, .I32, .I32)?,
+        .I32Eq | .I32Ne | .I32LtS | .I32LtU | .I32GtS | .I32GtU | .I32LeS | .I32LeU | .I32GeS | .I32GeU =>
+            check_binary(mut fv, .I32, .I32)?,
+        .I64Eqz => check_unary(mut fv, .I64, .I32)?,
+        .I64Eq | .I64Ne | .I64LtS | .I64LtU | .I64GtS | .I64GtU | .I64LeS | .I64LeU | .I64GeS | .I64GeU =>
+            check_binary(mut fv, .I64, .I32)?,
+        .F32Eq | .F32Ne | .F32Lt | .F32Gt | .F32Le | .F32Ge => check_binary(mut fv, .F32, .I32)?,
+        .F64Eq | .F64Ne | .F64Lt | .F64Gt | .F64Le | .F64Ge => check_binary(mut fv, .F64, .I32)?,
+
+        // i32 ALU
+        .I32Clz | .I32Ctz | .I32Popcnt => check_unary(mut fv, .I32, .I32)?,
+        .I32Add
+        | .I32Sub
+        | .I32Mul
+        | .I32DivS
+        | .I32DivU
+        | .I32RemS
+        | .I32RemU
+        | .I32And
+        | .I32Or
+        | .I32Xor
+        | .I32Shl
+        | .I32ShrS
+        | .I32ShrU
+        | .I32Rotl
+        | .I32Rotr => check_binary(mut fv, .I32, .I32)?,
+
+        // i64 ALU
+        .I64Clz | .I64Ctz | .I64Popcnt => check_unary(mut fv, .I64, .I64)?,
+        .I64Add
+        | .I64Sub
+        | .I64Mul
+        | .I64DivS
+        | .I64DivU
+        | .I64RemS
+        | .I64RemU
+        | .I64And
+        | .I64Or
+        | .I64Xor
+        | .I64Shl
+        | .I64ShrS
+        | .I64ShrU
+        | .I64Rotl
+        | .I64Rotr => check_binary(mut fv, .I64, .I64)?,
+
+        // f32 ALU
+        .F32Abs | .F32Neg | .F32Ceil | .F32Floor | .F32Trunc | .F32Nearest | .F32Sqrt =>
+            check_unary(mut fv, .F32, .F32)?,
+        .F32Add | .F32Sub | .F32Mul | .F32Div | .F32Min | .F32Max | .F32Copysign =>
+            check_binary(mut fv, .F32, .F32)?,
+
+        // f64 ALU
+        .F64Abs | .F64Neg | .F64Ceil | .F64Floor | .F64Trunc | .F64Nearest | .F64Sqrt =>
+            check_unary(mut fv, .F64, .F64)?,
+        .F64Add | .F64Sub | .F64Mul | .F64Div | .F64Min | .F64Max | .F64Copysign =>
+            check_binary(mut fv, .F64, .F64)?,
+
+        // Conversions
+        .I32WrapI64 => check_unary(mut fv, .I64, .I32)?,
+        .I32TruncF32S | .I32TruncF32U | .I32ReinterpretF32 => check_unary(mut fv, .F32, .I32)?,
+        .I32TruncF64S | .I32TruncF64U => check_unary(mut fv, .F64, .I32)?,
+        .I64ExtendI32S | .I64ExtendI32U => check_unary(mut fv, .I32, .I64)?,
+        .I64TruncF32S | .I64TruncF32U => check_unary(mut fv, .F32, .I64)?,
+        .I64TruncF64S | .I64TruncF64U | .I64ReinterpretF64 => check_unary(mut fv, .F64, .I64)?,
+        .F32ConvertI32S | .F32ConvertI32U | .F32ReinterpretI32 => check_unary(mut fv, .I32, .F32)?,
+        .F32ConvertI64S | .F32ConvertI64U => check_unary(mut fv, .I64, .F32)?,
+        .F32DemoteF64 => check_unary(mut fv, .F64, .F32)?,
+        .F64ConvertI32S | .F64ConvertI32U => check_unary(mut fv, .I32, .F64)?,
+        .F64ConvertI64S | .F64ConvertI64U | .F64ReinterpretI64 => check_unary(mut fv, .I64, .F64)?,
+        .F64PromoteF32 => check_unary(mut fv, .F32, .F64)?,
+
+        // Sign-Extension
+        .I32Extend8S | .I32Extend16S => {
+            if !ctx.features.sign_extension {
+                fail WasmError.new(.FeatureDisabled, fv.off, "sign-extension operator requires sign-extension feature")
+            }
+            check_unary(mut fv, .I32, .I32)?
+        }
+        .I64Extend8S | .I64Extend16S | .I64Extend32S => {
+            if !ctx.features.sign_extension {
+                fail WasmError.new(.FeatureDisabled, fv.off, "sign-extension operator requires sign-extension feature")
+            }
+            check_unary(mut fv, .I64, .I64)?
+        }
+
+        // Reference Types
+        .RefNull(r) => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "ref.null requires reference-types feature")
+            }
+            fv.push_known(ValType.from_ref(r))
+        }
+        .RefIsNull => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "ref.is_null requires reference-types feature")
+            }
+            let opd: OperandType = fv.pop_any()?
+            if opd is .Known(t) {
+                if !t.is_ref() {
+                    fail WasmError.new(.TypeMismatch, fv.off, "ref.is_null requires a reference type operand")
+                }
+            }
+            fv.push_known(.I32)
+        }
+        .RefFunc(fidx) => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "ref.func requires reference-types feature")
+            }
+            if fidx.to_u64() >= ctx.funcs.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "ref.func index out of bounds")
+            }
+            if !ctx.declared_funcs[fidx.to_u64()] {
+                fail WasmError.new(.UndeclaredFunctionReference, fv.off, "undeclared function reference in ref.func")
+            }
+            fv.push_known(.FuncRef)
+        }
+
+        // Prefixed 0xFC: Saturating Float-to-Int
+        .I32TruncSatF32S | .I32TruncSatF32U => {
+            if !ctx.features.saturating_float_to_int {
+                fail WasmError.new(.FeatureDisabled, fv.off, "saturating float-to-int feature disabled")
+            }
+            check_unary(mut fv, .F32, .I32)?
+        }
+        .I32TruncSatF64S | .I32TruncSatF64U => {
+            if !ctx.features.saturating_float_to_int {
+                fail WasmError.new(.FeatureDisabled, fv.off, "saturating float-to-int feature disabled")
+            }
+            check_unary(mut fv, .F64, .I32)?
+        }
+        .I64TruncSatF32S | .I64TruncSatF32U => {
+            if !ctx.features.saturating_float_to_int {
+                fail WasmError.new(.FeatureDisabled, fv.off, "saturating float-to-int feature disabled")
+            }
+            check_unary(mut fv, .F32, .I64)?
+        }
+        .I64TruncSatF64S | .I64TruncSatF64U => {
+            if !ctx.features.saturating_float_to_int {
+                fail WasmError.new(.FeatureDisabled, fv.off, "saturating float-to-int feature disabled")
+            }
+            check_unary(mut fv, .F64, .I64)?
+        }
+
+        // Prefixed 0xFC: Bulk Memory & Bulk Table
+        .MemoryInit { data_index, mem } => {
+            if !ctx.features.bulk_memory {
+                fail WasmError.new(.FeatureDisabled, fv.off, "memory.init requires bulk-memory feature")
+            }
+            let .Some(dc) = ctx.data_count else {
+                fail WasmError.new(.DataCountMismatch, fv.off, "data count section required for memory.init")
+            }
+            if data_index >= dc {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "memory.init data segment index out of bounds")
+            }
+            if mem.to_u64() >= ctx.memories.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "memory.init memory index out of bounds")
+            }
+            let addr_ty: ValType = ctx.memories[mem.to_u64()].index_type()
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(addr_ty)?
+        }
+        .DataDrop(data_index) => {
+            if !ctx.features.bulk_memory {
+                fail WasmError.new(.FeatureDisabled, fv.off, "data.drop requires bulk-memory feature")
+            }
+            let .Some(dc) = ctx.data_count else {
+                fail WasmError.new(.DataCountMismatch, fv.off, "data count section required for data.drop")
+            }
+            if data_index >= dc {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "data.drop data segment index out of bounds")
+            }
+        }
+        .MemoryCopy { dst_mem, src_mem } => {
+            if !ctx.features.bulk_memory {
+                fail WasmError.new(.FeatureDisabled, fv.off, "memory.copy requires bulk-memory feature")
+            }
+            if dst_mem.to_u64() >= ctx.memories.len() || src_mem.to_u64() >= ctx.memories.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "memory.copy memory index out of bounds")
+            }
+            let dst_ty: ValType = ctx.memories[dst_mem.to_u64()].index_type()
+            let src_ty: ValType = ctx.memories[src_mem.to_u64()].index_type()
+            let len_ty: ValType = if dst_ty == .I64 && src_ty == .I64 { .I64 } else { .I32 }
+            let _ = fv.pop_expect(len_ty)?
+            let _ = fv.pop_expect(src_ty)?
+            let _ = fv.pop_expect(dst_ty)?
+        }
+        .MemoryFill(mem) => {
+            if !ctx.features.bulk_memory {
+                fail WasmError.new(.FeatureDisabled, fv.off, "memory.fill requires bulk-memory feature")
+            }
+            if mem.to_u64() >= ctx.memories.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "memory.fill memory index out of bounds")
+            }
+            let addr_ty: ValType = ctx.memories[mem.to_u64()].index_type()
+            let _ = fv.pop_expect(addr_ty)?
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(addr_ty)?
+        }
+        .TableInit { elem_index, table } => {
+            if !ctx.features.bulk_memory {
+                fail WasmError.new(.FeatureDisabled, fv.off, "table.init requires bulk-memory feature")
+            }
+            if elem_index.to_u64() >= ctx.elem_types.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "table.init element index out of bounds")
+            }
+            if table.to_u64() >= ctx.tables.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "table.init table index out of bounds")
+            }
+            let tbl: TableType = ctx.tables[table.to_u64()]
+            if ctx.elem_types[elem_index.to_u64()] != tbl.element_type {
+                fail WasmError.new(.TypeMismatch, fv.off, "table.init element type mismatch")
+            }
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(tbl.index_type())?
+        }
+        .ElemDrop(elem_index) => {
+            if !ctx.features.bulk_memory {
+                fail WasmError.new(.FeatureDisabled, fv.off, "elem.drop requires bulk-memory feature")
+            }
+            if elem_index.to_u64() >= ctx.elem_types.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "elem.drop element index out of bounds")
+            }
+        }
+        .TableCopy { dst_table, src_table } => {
+            if !ctx.features.bulk_memory {
+                fail WasmError.new(.FeatureDisabled, fv.off, "table.copy requires bulk-memory feature")
+            }
+            if dst_table.to_u64() >= ctx.tables.len() || src_table.to_u64() >= ctx.tables.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "table.copy table index out of bounds")
+            }
+            let dst_t: TableType = ctx.tables[dst_table.to_u64()]
+            let src_t: TableType = ctx.tables[src_table.to_u64()]
+            if dst_t.element_type != src_t.element_type {
+                fail WasmError.new(.TypeMismatch, fv.off, "table.copy element type mismatch")
+            }
+            let dst_idx: ValType = dst_t.index_type()
+            let src_idx: ValType = src_t.index_type()
+            let len_ty: ValType = if dst_idx == .I64 && src_idx == .I64 { .I64 } else { .I32 }
+            let _ = fv.pop_expect(len_ty)?
+            let _ = fv.pop_expect(src_idx)?
+            let _ = fv.pop_expect(dst_idx)?
+        }
+        .TableGrow(table) => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "table.grow requires reference-types feature")
+            }
+            if table.to_u64() >= ctx.tables.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "table.grow table index out of bounds")
+            }
+            let tbl: TableType = ctx.tables[table.to_u64()]
+            let idx_ty: ValType = tbl.index_type()
+            let _ = fv.pop_expect(idx_ty)?
+            let _ = fv.pop_expect(ValType.from_ref(tbl.element_type))?
+            fv.push_known(idx_ty)
+        }
+        .TableSize(table) => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "table.size requires reference-types feature")
+            }
+            if table.to_u64() >= ctx.tables.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "table.size table index out of bounds")
+            }
+            fv.push_known(ctx.tables[table.to_u64()].index_type())
+        }
+        .TableFill(table) => {
+            if !ctx.features.reference_types {
+                fail WasmError.new(.FeatureDisabled, fv.off, "table.fill requires reference-types feature")
+            }
+            if table.to_u64() >= ctx.tables.len() {
+                fail WasmError.new(.IndexOutOfBounds, fv.off, "table.fill table index out of bounds")
+            }
+            let tbl: TableType = ctx.tables[table.to_u64()]
+            let idx_ty: ValType = tbl.index_type()
+            let _ = fv.pop_expect(idx_ty)?
+            let _ = fv.pop_expect(ValType.from_ref(tbl.element_type))?
+            let _ = fv.pop_expect(idx_ty)?
+        }
+
+        // Prefixed 0xFD: SIMD128
+        .V128Load(ma)
+        | .V128Load8x8S(ma)
+        | .V128Load8x8U(ma)
+        | .V128Load16x4S(ma)
+        | .V128Load16x4U(ma)
+        | .V128Load32x2S(ma)
+        | .V128Load32x2U(ma)
+        | .V128Load8Splat(ma)
+        | .V128Load16Splat(ma)
+        | .V128Load32Splat(ma)
+        | .V128Load64Splat(ma)
+        | .V128Load32Zero(ma)
+        | .V128Load64Zero(ma) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD load requires SIMD feature")
+            }
+            check_load(mut fv, ctx, ma, .V128)?
+        }
+        .V128Store(ma) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "v128.store requires SIMD feature")
+            }
+            check_store(mut fv, ctx, ma, .V128)?
+        }
+        .V128Load8Lane { memarg, lane } => check_simd_load_lane(mut fv, ctx, memarg, lane, 16u8)?,
+        .V128Load16Lane { memarg, lane } => check_simd_load_lane(mut fv, ctx, memarg, lane, 8u8)?,
+        .V128Load32Lane { memarg, lane } => check_simd_load_lane(mut fv, ctx, memarg, lane, 4u8)?,
+        .V128Load64Lane { memarg, lane } => check_simd_load_lane(mut fv, ctx, memarg, lane, 2u8)?,
+        .V128Store8Lane { memarg, lane } => check_simd_store_lane(mut fv, ctx, memarg, lane, 16u8)?,
+        .V128Store16Lane { memarg, lane } => check_simd_store_lane(mut fv, ctx, memarg, lane, 8u8)?,
+        .V128Store32Lane { memarg, lane } => check_simd_store_lane(mut fv, ctx, memarg, lane, 4u8)?,
+        .V128Store64Lane { memarg, lane } => check_simd_store_lane(mut fv, ctx, memarg, lane, 2u8)?,
+        .V128Const(_) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "v128.const requires SIMD feature")
+            }
+            fv.push_known(.V128)
+        }
+        .I8x16Shuffle(lanes) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "i8x16.shuffle requires SIMD feature")
+            }
+            for l in lanes {
+                check_lane(l, 32u8, fv.off)?
+            }
+            check_binary(mut fv, .V128, .V128)?
+        }
+        .I8x16ExtractLaneS(l) | .I8x16ExtractLaneU(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD extract_lane requires SIMD feature")
+            }
+            check_lane(l, 16u8, fv.off)?
+            check_unary(mut fv, .V128, .I32)?
+        }
+        .I8x16ReplaceLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD replace_lane requires SIMD feature")
+            }
+            check_lane(l, 16u8, fv.off)?
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(.V128)?
+            fv.push_known(.V128)
+        }
+        .I16x8ExtractLaneS(l) | .I16x8ExtractLaneU(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD extract_lane requires SIMD feature")
+            }
+            check_lane(l, 8u8, fv.off)?
+            check_unary(mut fv, .V128, .I32)?
+        }
+        .I16x8ReplaceLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD replace_lane requires SIMD feature")
+            }
+            check_lane(l, 8u8, fv.off)?
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(.V128)?
+            fv.push_known(.V128)
+        }
+        .I32x4ExtractLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD extract_lane requires SIMD feature")
+            }
+            check_lane(l, 4u8, fv.off)?
+            check_unary(mut fv, .V128, .I32)?
+        }
+        .I32x4ReplaceLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD replace_lane requires SIMD feature")
+            }
+            check_lane(l, 4u8, fv.off)?
+            let _ = fv.pop_expect(.I32)?
+            let _ = fv.pop_expect(.V128)?
+            fv.push_known(.V128)
+        }
+        .I64x2ExtractLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD extract_lane requires SIMD feature")
+            }
+            check_lane(l, 2u8, fv.off)?
+            check_unary(mut fv, .V128, .I64)?
+        }
+        .I64x2ReplaceLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD replace_lane requires SIMD feature")
+            }
+            check_lane(l, 2u8, fv.off)?
+            let _ = fv.pop_expect(.I64)?
+            let _ = fv.pop_expect(.V128)?
+            fv.push_known(.V128)
+        }
+        .F32x4ExtractLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD extract_lane requires SIMD feature")
+            }
+            check_lane(l, 4u8, fv.off)?
+            check_unary(mut fv, .V128, .F32)?
+        }
+        .F32x4ReplaceLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD replace_lane requires SIMD feature")
+            }
+            check_lane(l, 4u8, fv.off)?
+            let _ = fv.pop_expect(.F32)?
+            let _ = fv.pop_expect(.V128)?
+            fv.push_known(.V128)
+        }
+        .F64x2ExtractLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD extract_lane requires SIMD feature")
+            }
+            check_lane(l, 2u8, fv.off)?
+            check_unary(mut fv, .V128, .F64)?
+        }
+        .F64x2ReplaceLane(l) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD replace_lane requires SIMD feature")
+            }
+            check_lane(l, 2u8, fv.off)?
+            let _ = fv.pop_expect(.F64)?
+            let _ = fv.pop_expect(.V128)?
+            fv.push_known(.V128)
+        }
+        .Simd(sop) => {
+            if !ctx.features.simd {
+                fail WasmError.new(.FeatureDisabled, fv.off, "SIMD instruction requires SIMD feature")
+            }
+            match sop.sig() {
+                .UnaryV128 => check_unary(mut fv, .V128, .V128)?,
+                .BinaryV128 => check_binary(mut fv, .V128, .V128)?,
+                .TernaryV128 => {
+                    let _ = fv.pop_expect(.V128)?
+                    let _ = fv.pop_expect(.V128)?
+                    let _ = fv.pop_expect(.V128)?
+                    fv.push_known(.V128)
+                }
+                .TestToI32 => check_unary(mut fv, .V128, .I32)?,
+                .ShiftV128 => {
+                    let _ = fv.pop_expect(.I32)?
+                    let _ = fv.pop_expect(.V128)?
+                    fv.push_known(.V128)
+                }
+                .SplatI32 => check_unary(mut fv, .I32, .V128)?,
+                .SplatI64 => check_unary(mut fv, .I64, .V128)?,
+                .SplatF32 => check_unary(mut fv, .F32, .V128)?,
+                .SplatF64 => check_unary(mut fv, .F64, .V128)?,
+            }
+        }
+    }
+}
+
+priv fn validate_function_body(ctx: ModuleContext, type_idx: u32, body: FunctionBody) fails { WasmError } {
+    let off: u64 = body.range.start
+    let ft: FuncType = ctx.types[type_idx.to_u64()].clone()
+    let locals: Vec<ValType> = Vec.with_capacity<ValType>(ft.params.len())
+    let total_locals: u64 = ft.params.len()
+    for p in ft.params {
+        locals.push(p)
+    }
+    for decl in body.locals {
+        check_val_type_enabled(decl.ty, ctx.features, off)?
+        total_locals += decl.count.to_u64()
+        if total_locals > ctx.limits.max_function_locals.to_u64() {
+            fail WasmError.new(.LimitExceeded, off, "total function locals (params + locals) exceed limit")
+        }
+        for _ in 0..decl.count.to_u64() {
+            locals.push(decl.ty)
+        }
+    }
+
+    let fv: FuncValidator = FuncValidator.new(move locals, ft.results.view_of(), off)
+    for op in body.operators {
+        validate_operator(mut fv, ctx, op)?
+    }
+    if !fv.ctrl.is_empty() {
+        fail WasmError.new(.ControlFlowMismatch, off, "function body ended with unclosed control frames")
+    }
+}
+
+/// Validate a decoded `Module` against this `Validator`'s features and limits.
+pub fn Validator.validate_module(v: Validator, m: Module) fails { WasmError } {
+    if m.version != WASM_VERSION_1 {
+        fail WasmError.new(.UnsupportedVersion, 4u64, "unsupported WebAssembly module version")
+    }
+
+    // 1. Validate Types
+    if m.types.len() > v.limits.max_types.to_u64() {
+        fail WasmError.new(.LimitExceeded, 0u64, "module type count exceeds limit")
+    }
+    for ft in m.types {
+        if !v.features.multi_value && ft.results.len() > 1u64 {
+            fail WasmError.new(.FeatureDisabled, 0u64, "multiple function results require multi-value feature")
+        }
+        if ft.params.len() > v.limits.max_function_params.to_u64() {
+            fail WasmError.new(.LimitExceeded, 0u64, "function parameter count exceeds limit")
+        }
+        if ft.results.len() > v.limits.max_function_results.to_u64() {
+            fail WasmError.new(.LimitExceeded, 0u64, "function result count exceeds limit")
+        }
+        for pt in ft.params {
+            check_val_type_enabled(pt, v.features, 0u64)?
+        }
+        for rt in ft.results {
+            check_val_type_enabled(rt, v.features, 0u64)?
+        }
+    }
+
+    let ctx: ModuleContext = ModuleContext {
+        types: m.types.clone(),
+        funcs: [],
+        tables: [],
+        memories: [],
+        globals: [],
+        elem_types: [],
+        data_count: m.data_count,
+        num_imported_globals: 0u32,
+        declared_funcs: [],
+        features: v.features,
+        limits: v.limits.clone(),
+    }
+
+    // 2. Validate Imports and populate initial index spaces
+    for imp in m.imports {
+        match imp.kind {
+            .Func(ty_idx) => {
+                if ty_idx.to_u64() >= ctx.types.len() {
+                    fail WasmError.new(.IndexOutOfBounds, 0u64, "imported function type index out of bounds")
+                }
+                ctx.funcs.push(ty_idx)
+            }
+            .Table(tt) => {
+                check_table_type(tt, v.features, 0u64)?
+                ctx.tables.push(tt)
+            }
+            .Memory(mt) => {
+                check_memory_type(mt, v.features, 0u64)?
+                ctx.memories.push(mt)
+            }
+            .Global(gt) => {
+                check_val_type_enabled(gt.content_type, v.features, 0u64)?
+                if gt.mutable && !v.features.mutable_global {
+                    fail WasmError.new(.FeatureDisabled, 0u64, "imported mutable global requires mutable-global feature")
+                }
+                ctx.globals.push(gt)
+                ctx.num_imported_globals += 1u32
+            }
+        }
+    }
+
+    // 3. Validate Function declarations and match against Code section count
+    if m.functions.len() != m.codes.len() {
+        fail WasmError.new(.FunctionCodeCountMismatch, 0u64, "function and code section counts differ")
+    }
+    for ty_idx in m.functions {
+        if ty_idx.to_u64() >= ctx.types.len() {
+            fail WasmError.new(.IndexOutOfBounds, 0u64, "defined function type index out of bounds")
+        }
+        ctx.funcs.push(ty_idx)
+    }
+    if ctx.funcs.len() > v.limits.max_functions.to_u64() {
+        fail WasmError.new(.LimitExceeded, 0u64, "total function count exceeds limit")
+    }
+    for _ in 0..ctx.funcs.len() {
+        ctx.declared_funcs.push(false)
+    }
+
+    // 4. Validate Tables
+    for tt in m.tables {
+        check_table_type(tt, v.features, 0u64)?
+        ctx.tables.push(tt)
+    }
+    if !v.features.reference_types && ctx.tables.len() > 1u64 {
+        fail WasmError.new(.FeatureDisabled, 0u64, "multiple tables require reference-types feature")
+    }
+    if ctx.tables.len() > v.limits.max_tables.to_u64() {
+        fail WasmError.new(.LimitExceeded, 0u64, "total table count exceeds limit")
+    }
+
+    // 5. Validate Memories
+    for mt in m.memories {
+        check_memory_type(mt, v.features, 0u64)?
+        ctx.memories.push(mt)
+    }
+    if !v.features.multi_memory && ctx.memories.len() > 1u64 {
+        fail WasmError.new(.FeatureDisabled, 0u64, "multiple memories require multi-memory feature")
+    }
+    if ctx.memories.len() > v.limits.max_memories.to_u64() {
+        fail WasmError.new(.LimitExceeded, 0u64, "total memory count exceeds limit")
+    }
+
+    // 6. Validate Globals and their constant initializers
+    for g in m.globals {
+        check_val_type_enabled(g.ty.content_type, v.features, g.init.range.start)?
+        validate_const_expr(mut ctx, g.init, g.ty.content_type, true)?
+        ctx.globals.push(g.ty)
+    }
+    if ctx.globals.len() > v.limits.max_globals.to_u64() {
+        fail WasmError.new(.LimitExceeded, 0u64, "total global count exceeds limit")
+    }
+
+    // 7. Validate Exports (unique names via SipHash SecureMap + valid indices)
+    let sip_key: std.crypto.SipKey = std.crypto.SipKey.from_bytes([
+        0x77u8, 0x61u8, 0x73u8, 0x6Du8, 0x70u8, 0x61u8, 0x72u8, 0x73u8,
+        0x65u8, 0x72u8, 0x2Du8, 0x76u8, 0x30u8, 0x2Eu8, 0x31u8, 0x30u8,
+    ])
+    let seen_exports: std.SecureMap<str, bool> = std.SecureMap.with_key<str, bool>(sip_key)
+    for exp in m.exports {
+        if seen_exports.contains_str(exp.name) {
+            fail WasmError.new(.DuplicateExport, 0u64, "duplicate export name")
+        }
+        seen_exports.insert(exp.name.clone(), true)
+        match exp.kind {
+            .Func => {
+                if exp.index.to_u64() >= ctx.funcs.len() {
+                    fail WasmError.new(.IndexOutOfBounds, 0u64, "exported function index out of bounds")
+                }
+                mark_declared_func(mut ctx, exp.index, 0u64)?
+            }
+            .Table => {
+                if exp.index.to_u64() >= ctx.tables.len() {
+                    fail WasmError.new(.IndexOutOfBounds, 0u64, "exported table index out of bounds")
+                }
+            }
+            .Memory => {
+                if exp.index.to_u64() >= ctx.memories.len() {
+                    fail WasmError.new(.IndexOutOfBounds, 0u64, "exported memory index out of bounds")
+                }
+            }
+            .Global => {
+                if exp.index.to_u64() >= ctx.globals.len() {
+                    fail WasmError.new(.IndexOutOfBounds, 0u64, "exported global index out of bounds")
+                }
+                if ctx.globals[exp.index.to_u64()].mutable && !v.features.mutable_global {
+                    fail WasmError.new(.FeatureDisabled, 0u64, "exported mutable global requires mutable-global feature")
+                }
+            }
+        }
+    }
+
+    // 8. Validate Start function (`[] -> []`)
+    if m.start is .Some(start_idx) {
+        if start_idx.to_u64() >= ctx.funcs.len() {
+            fail WasmError.new(.IndexOutOfBounds, 0u64, "start function index out of bounds")
+        }
+        let sty_idx: u32 = ctx.funcs[start_idx.to_u64()]
+        if !ctx.types[sty_idx.to_u64()].params.is_empty() || !ctx.types[sty_idx.to_u64()].results.is_empty() {
+            fail WasmError.new(.InvalidStartFunction, 0u64, "start function must have signature [] -> []")
+        }
+    }
+
+    // 9. Validate Element segments and record declared function references
+    for seg in m.elements {
+        let seg_off: u64 = seg.range.start
+        let elem_ref_ty: RefType = match seg.items {
+            .Functions(_) => .FuncRef,
+            .Expressions { ty, .. } => {
+                if !v.features.reference_types {
+                    fail WasmError.new(.FeatureDisabled, seg_off, "element expressions require reference-types feature")
+                }
+                ty
+            }
+        }
+        match seg.kind {
+            .Passive | .Declared => {
+                if !v.features.bulk_memory {
+                    fail WasmError.new(.FeatureDisabled, seg_off, "passive/declarative element segments require bulk-memory feature")
+                }
+            }
+            .Active { table_index, offset } => {
+                if table_index != 0u32 && !v.features.reference_types {
+                    fail WasmError.new(.FeatureDisabled, seg_off, "non-zero table index in element segment requires reference-types")
+                }
+                if table_index.to_u64() >= ctx.tables.len() {
+                    fail WasmError.new(.IndexOutOfBounds, seg_off, "element segment table index out of bounds")
+                }
+                let tbl: TableType = ctx.tables[table_index.to_u64()]
+                if elem_ref_ty != tbl.element_type {
+                    fail WasmError.new(.TypeMismatch, seg_off, "element segment type does not match target table element type")
+                }
+                validate_const_expr(mut ctx, offset, tbl.index_type(), false)?
+            }
+        }
+        match seg.items {
+            .Functions(funcs) => {
+                for f in funcs {
+                    mark_declared_func(mut ctx, f, seg_off)?
+                }
+            }
+            .Expressions { ty, exprs } => {
+                let exp_vt: ValType = ValType.from_ref(ty)
+                for expr in exprs {
+                    validate_const_expr(mut ctx, expr, exp_vt, true)?
+                }
+            }
+        }
+        ctx.elem_types.push(elem_ref_ty)
+    }
+
+    // 10. Validate DataCount vs Data section count
+    if m.data_count is .Some(dc) {
+        if !v.features.bulk_memory {
+            fail WasmError.new(.FeatureDisabled, 0u64, "data count section requires bulk-memory feature")
+        }
+        if dc.to_u64() != m.datas.len() {
+            fail WasmError.new(.DataCountMismatch, 0u64, "data count section disagrees with data section length")
+        }
+    }
+
+    // 11. Validate Data segments
+    for seg in m.datas {
+        let seg_off: u64 = seg.range.start
+        match seg.kind {
+            .Passive => {
+                if !v.features.bulk_memory {
+                    fail WasmError.new(.FeatureDisabled, seg_off, "passive data segment requires bulk-memory feature")
+                }
+            }
+            .Active { memory_index, offset } => {
+                if memory_index.to_u64() >= ctx.memories.len() {
+                    fail WasmError.new(.IndexOutOfBounds, seg_off, "data segment memory index out of bounds")
+                }
+                let idx_ty: ValType = ctx.memories[memory_index.to_u64()].index_type()
+                validate_const_expr(mut ctx, offset, idx_ty, false)?
+            }
+        }
+    }
+
+    // 12. Validate every defined function body with full polymorphic operand-stack checking
+    let fn_i: u64 = 0u64
+    for body in m.codes {
+        let ty_idx: u32 = m.functions[fn_i]
+        validate_function_body(ctx, ty_idx, body)?
+        fn_i += 1u64
+    }
+}
