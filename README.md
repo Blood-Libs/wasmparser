@@ -146,7 +146,7 @@ blood lint
 <!-- blood-libs:benchmarks:start -->
 ## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bytecodealliance/wasm-tools` (`wasmparser` 0.246.x) using identical fixtures, identical FNV-1a 64-bit output checksums (`12759041627981841193`), ABBA interleaving, and `5×` liveness gates. Full harness and all 30 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bytecodealliance/wasm-tools` (`wasmparser` 0.246.x) using identical fixtures, identical FNV-1a 64-bit output checksums (`12759041627981841193`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse and fully validate 24 V8-verified WebAssembly 2.0 binary modules (215 KiB, 735 defined functions, 102,036 decoded instructions across all Wasm 2.0 sections) and fold section/export/operator counts into FNV-1a.
 
