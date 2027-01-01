@@ -1,0 +1,29 @@
+# wasmparser (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) WebAssembly 2.0 binary parser, full type/control-flow validator, and WAT disassembler
+
+- Version: v0.2.0
+- Package name: wasmparser
+- Install: `blood pkg add github:Blood-Libs/wasmparser@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/wasmparser
+- Docs: https://blood-libs.github.io/wasmparser/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.498 ms vs Rust 0.712 ms (1.43x Rust/Blood)
+- WASM32: Blood 0.906 ms vs Rust 1.416 ms
+- Native ELF: Blood 289.8 KiB vs Rust 674.7 KiB (-57%)
+- Peak RSS: Blood 2368 KiB vs Rust 2648 KiB (-11%)
+
+## Modules (8 source files, 10804 LOC, 27 pub fn)
+- `encode.blood` (343 LOC, 14 pub fn, 1 pub types)
+- `error.blood` (206 LOC, 0 pub fn, 12 pub types)
+- `operator.blood` (1743 LOC, 2 pub fn, 6 pub types)
+- `parser.blood` (787 LOC, 4 pub fn, 2 pub types)
+- `reader.blood` (530 LOC, 1 pub fn, 1 pub types)
+- `types.blood` (583 LOC, 0 pub fn, 36 pub types)
+- `validator.blood` (3212 LOC, 1 pub fn, 1 pub types)
+- `wat.blood` (1327 LOC, 5 pub fn, 0 pub types)
